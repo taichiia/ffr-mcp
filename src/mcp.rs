@@ -38,16 +38,26 @@ fn jint(v: &Value) -> Result<i64, String> {
             }
         }
         Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
-        Value::String(s) => s.trim().parse::<i64>().map_err(|_| format!("invalid literal for int() with base 10: '{}'", s)),
-        _ => Err("int() argument must be a string, a bytes-like object or a real number".to_string()),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("invalid literal for int() with base 10: '{}'", s)),
+        _ => {
+            Err("int() argument must be a string, a bytes-like object or a real number".to_string())
+        }
     }
 }
 
 fn jfloat(v: &Value) -> Result<f64, String> {
     match v {
-        Value::Number(n) => n.as_f64().ok_or_else(|| "could not convert to float".to_string()),
+        Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| "could not convert to float".to_string()),
         Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        Value::String(s) => s.trim().parse::<f64>().map_err(|_| format!("could not convert string to float: '{}'", s)),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("could not convert string to float: '{}'", s)),
         _ => Err("float() argument must be a string or a real number".to_string()),
     }
 }
@@ -84,7 +94,11 @@ fn req_str(d: &Map<String, Value>, key: &str) -> Result<String, String> {
     match d.get(key) {
         None => Err(format!("'{}'", key)),
         Some(Value::String(s)) => Ok(s.clone()),
-        Some(other) => Err(format!("TypeError: {} must be a string, not {}", key, py_json(other))),
+        Some(other) => Err(format!(
+            "TypeError: {} must be a string, not {}",
+            key,
+            py_json(other)
+        )),
     }
 }
 
@@ -98,7 +112,13 @@ fn req_any(d: &Map<String, Value>, key: &str) -> Result<Value, String> {
 fn py_str_elem(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        Value::Bool(b) => if *b { "True".to_string() } else { "False".to_string() },
+        Value::Bool(b) => {
+            if *b {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
         Value::Null => "None".to_string(),
         Value::Number(n) => n.to_string(),
         other => py_json(other),
@@ -120,7 +140,10 @@ fn path_list(d: &Map<String, Value>, who: &str) -> Result<Vec<String>, String> {
         }
     }
     if pl.is_empty() {
-        return Err(format!("{}: provide 'paths' (array of paths) or 'path'", who));
+        return Err(format!(
+            "{}: provide 'paths' (array of paths) or 'path'",
+            who
+        ));
     }
     Ok(pl)
 }
@@ -244,7 +267,14 @@ fn conv_recent(d: &Value) -> Result<Args, String> {
             a.put_str("since", &py_str_elem(v));
         }
     }
-    a.put("min_size", Val::Float(if get_bool(&d, "min_size_mb", false) { jfloat(d.get("min_size_mb").unwrap())? } else { 0.0 }));
+    a.put(
+        "min_size",
+        Val::Float(if get_bool(&d, "min_size_mb", false) {
+            jfloat(d.get("min_size_mb").unwrap())?
+        } else {
+            0.0
+        }),
+    );
     a.put("top", Val::Int(get_int(&d, "top", 100)?));
     if let Some(v) = d.get("db") {
         if !v.is_null() {
@@ -273,9 +303,23 @@ fn conv_find(d: &Value) -> Result<Args, String> {
         Some(v) => a.put_str("name", &py_str_elem(v)),
     }
     let mins = d.get("min_size_mb");
-    a.put("min_size", Val::Float(if mins.map(truthy).unwrap_or(false) { jfloat(mins.unwrap())? } else { 0.0 }));
+    a.put(
+        "min_size",
+        Val::Float(if mins.map(truthy).unwrap_or(false) {
+            jfloat(mins.unwrap())?
+        } else {
+            0.0
+        }),
+    );
     let maxs = d.get("max_size_mb");
-    a.put("max_size", Val::Float(if maxs.map(truthy).unwrap_or(false) { jfloat(maxs.unwrap())? } else { 0.0 }));
+    a.put(
+        "max_size",
+        Val::Float(if maxs.map(truthy).unwrap_or(false) {
+            jfloat(maxs.unwrap())?
+        } else {
+            0.0
+        }),
+    );
     if let Some(v) = d.get("days") {
         if truthy(v) {
             a.put("days", Val::Float(jfloat(v)?));
@@ -473,8 +517,8 @@ fn conv_fn(name: &str) -> Option<fn(&Value) -> Result<Args, String>> {
 // CLI option names (e.g. {"filter":"x","running":true} -> --filter x --running).
 // --------------------------------------------------------------------------- //
 const NEW_TOOLS: &[&str] = &[
-    "run", "write", "cp", "mv", "rm", "mkdir", "touch", "reg", "eventlog", "svc", "net",
-    "sysinfo", "handles", "windows", "clip", "screen", "schedule", "open", "fetch", "job",
+    "run", "write", "cp", "mv", "rm", "mkdir", "touch", "reg", "eventlog", "svc", "net", "sysinfo",
+    "handles", "windows", "clip", "screen", "schedule", "open", "fetch", "job",
 ];
 
 fn conv_generic(name: &str, d: &Value) -> Result<Args, String> {
@@ -518,7 +562,11 @@ fn conv_generic(name: &str, d: &Value) -> Result<Args, String> {
 
 // `batch` tool: several tool calls in one MCP round trip.
 fn batch_tool(arguments: &Value) -> (String, bool, i32) {
-    let calls = arguments.get("calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let calls = arguments
+        .get("calls")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     if calls.is_empty() {
         return ("batch: calls[] is empty".to_string(), true, 1);
     }
@@ -526,7 +574,11 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
     let mut any_err = false;
     for c in &calls {
         let tool = c.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-        let args = c.get("args").or_else(|| c.get("arguments")).cloned().unwrap_or(Value::Object(Map::new()));
+        let args = c
+            .get("args")
+            .or_else(|| c.get("arguments"))
+            .cloned()
+            .unwrap_or(Value::Object(Map::new()));
         let (text, is_err, code) = if tool == "batch" {
             ("batch: nested batch not allowed".to_string(), true, 1)
         } else {
@@ -590,7 +642,10 @@ pub fn call_tool(name: &str, arguments: &Value) -> (String, bool, i32) {
     };
     let mut out: Vec<u8> = Vec::new();
     let mut err: Vec<u8> = Vec::new();
-    let mut cx = Ctx { out: &mut out, err: &mut err };
+    let mut cx = Ctx {
+        out: &mut out,
+        err: &mut err,
+    };
     match crate::dispatch(name, &a, &mut cx) {
         Ok(code) => {
             let o = String::from_utf8_lossy(&out).into_owned();
@@ -618,14 +673,24 @@ pub fn call_tool(name: &str, arguments: &Value) -> (String, bool, i32) {
 // JSON-RPC handling
 // --------------------------------------------------------------------------- //
 fn result(id: Value, result: Value) -> Value {
-    obj(vec![("jsonrpc", Value::String("2.0".into())), ("id", id), ("result", result)])
+    obj(vec![
+        ("jsonrpc", Value::String("2.0".into())),
+        ("id", id),
+        ("result", result),
+    ])
 }
 
 fn error(id: Value, code: i64, message: &str) -> Value {
     obj(vec![
         ("jsonrpc", Value::String("2.0".into())),
         ("id", id),
-        ("error", obj(vec![("code", Value::Number(code.into())), ("message", Value::String(message.into()))])),
+        (
+            "error",
+            obj(vec![
+                ("code", Value::Number(code.into())),
+                ("message", Value::String(message.into())),
+            ]),
+        ),
     ])
 }
 
@@ -647,7 +712,13 @@ fn handle(msg: &Value) -> Option<Value> {
     match method {
         "initialize" => {
             // Negotiate only versions we actually speak; never echo arbitrary/unknown strings.
-            const SUPPORTED_PROTOCOLS: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+            const SUPPORTED_PROTOCOLS: &[&str] = &[
+                "2026-07-28",
+                "2025-11-25",
+                "2025-06-18",
+                "2025-03-26",
+                "2024-11-05",
+            ];
             const DEFAULT_PROTOCOL: &str = "2025-03-26";
             let ver = params
                 .and_then(|p| p.get("protocolVersion"))
@@ -676,16 +747,31 @@ fn handle(msg: &Value) -> Option<Value> {
         "ping" => Some(result(req_id, obj(vec![]))),
         "tools/list" => Some(result(req_id, obj(vec![("tools", tools_value())]))),
         "tools/call" => {
-            let name = params.and_then(|p| p.get("name")).and_then(|v| v.as_str()).unwrap_or("");
-            let arguments = params.and_then(|p| p.get("arguments")).cloned().unwrap_or(Value::Object(Map::new()));
+            let name = params
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let arguments = params
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or(Value::Object(Map::new()));
             let (text, is_err, _code) = call_tool(name, &arguments);
             let res = obj(vec![
-                ("content", Value::Array(vec![obj(vec![("type", Value::String("text".into())), ("text", Value::String(text))])])),
+                (
+                    "content",
+                    Value::Array(vec![obj(vec![
+                        ("type", Value::String("text".into())),
+                        ("text", Value::String(text)),
+                    ])]),
+                ),
                 ("isError", Value::Bool(is_err)),
             ]);
             Some(result(req_id, res))
         }
-        "resources/list" => Some(result(req_id, obj(vec![("resources", Value::Array(vec![]))]))),
+        "resources/list" => Some(result(
+            req_id,
+            obj(vec![("resources", Value::Array(vec![]))]),
+        )),
         "prompts/list" => Some(result(req_id, obj(vec![("prompts", Value::Array(vec![]))]))),
         "logging/setLevel" => Some(result(req_id, obj(vec![]))),
         _ => {

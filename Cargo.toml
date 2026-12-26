@@ -2,6 +2,7 @@
 name = "ffr"
 version = "3.3.0"
 edition = "2021"
+rust-version = "1.89"
 description = "ffr — a fast file helper and host-side MCP server for Windows"
 license = "MIT"
 authors = ["taichiia"]
@@ -16,7 +17,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = "2"
 sha1 = "0.10"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [profile.release]
 opt-level = 3

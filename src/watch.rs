@@ -29,7 +29,9 @@ mod imp {
     use serde_json::Value;
 
     use crate::fsops::abspath_str;
-    use crate::util::{emit_rows, jnum_f, jnum_i, jnum_u, obj, py_fstr, vs_owned, Args, CmdResult, Ctx};
+    use crate::util::{
+        emit_rows, jnum_f, jnum_i, jnum_u, obj, py_fstr, vs_owned, Args, CmdResult, Ctx,
+    };
 
     #[allow(non_snake_case)]
     mod w {
@@ -68,7 +70,10 @@ mod imp {
     }
 
     fn wide(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     struct Rec {
@@ -83,7 +88,10 @@ mod imp {
         let root = abspath_str(&a.str("path"));
         let seconds = a.float_or("seconds", 30.0);
         if !seconds.is_finite() || seconds < 0.0 || seconds > 86400.0 {
-            return Err(format!("ff watch: --seconds must be a finite number in 0..86400 (got {})", seconds));
+            return Err(format!(
+                "ff watch: --seconds must be a finite number in 0..86400 (got {})",
+                seconds
+            ));
         }
         let top = a.int_nz("top", 30);
         let min_delta = a.int_or("min_delta", 0);
@@ -109,7 +117,11 @@ mod imp {
         let fin2 = finished.clone();
         let hh = h as usize;
         thread::spawn(move || {
-            thread::sleep(Duration::from_secs_f64(if seconds > 0.0 { seconds } else { 0.0 }));
+            thread::sleep(Duration::from_secs_f64(if seconds > 0.0 {
+                seconds
+            } else {
+                0.0
+            }));
             while !fin2.load(Ordering::Relaxed) {
                 unsafe {
                     w::CancelIoEx(hh as w::HANDLE, std::ptr::null_mut());
@@ -142,7 +154,11 @@ mod imp {
                 if e == 995 {
                     break; // ERROR_OPERATION_ABORTED
                 }
-                let _ = writeln!(cx.err, "ff watch: ReadDirectoryChangesW failed (WinError {})", e);
+                let _ = writeln!(
+                    cx.err,
+                    "ff watch: ReadDirectoryChangesW failed (WinError {})",
+                    e
+                );
                 break;
             }
             let nb = nbytes as usize;
@@ -156,10 +172,21 @@ mod imp {
                 if off + 12 > data.len() {
                     break;
                 }
-                let nxt = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
-                let action = u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]);
-                let namelen =
-                    u32::from_le_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]) as usize;
+                let nxt =
+                    u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+                        as usize;
+                let action = u32::from_le_bytes([
+                    data[off + 4],
+                    data[off + 5],
+                    data[off + 6],
+                    data[off + 7],
+                ]);
+                let namelen = u32::from_le_bytes([
+                    data[off + 8],
+                    data[off + 9],
+                    data[off + 10],
+                    data[off + 11],
+                ]) as usize;
                 let nstart = off + 12;
                 let nend = (nstart + namelen).min(data.len());
                 let units: Vec<u16> = data[nstart..nend]
@@ -167,7 +194,10 @@ mod imp {
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 let name = String::from_utf16_lossy(&units);
-                let full = PathBuf::from(&root).join(&name).to_string_lossy().into_owned();
+                let full = PathBuf::from(&root)
+                    .join(&name)
+                    .to_string_lossy()
+                    .into_owned();
                 total_events += 1;
                 let rec = events.entry(full.clone()).or_insert(Rec {
                     first: None,
@@ -248,25 +278,32 @@ mod imp {
         let secs = seconds;
         let out = &mut *cx.out;
         let err = &mut *cx.err;
-        emit_rows(out, a, &rows, Some(&summary), &["path", "delta", "size", "hits"], &mut move |w, rows, _| {
-            for r in rows {
+        emit_rows(
+            out,
+            a,
+            &rows,
+            Some(&summary),
+            &["path", "delta", "size", "hits"],
+            &mut move |w, rows, _| {
+                for r in rows {
+                    let _ = writeln!(
+                        w,
+                        "{:+}\t{}\t{}\t{}",
+                        r.get("delta").and_then(|v| v.as_i64()).unwrap_or(0),
+                        r.get("size").map(|v| v.to_string()).unwrap_or_default(),
+                        r.get("hits").map(|v| v.to_string()).unwrap_or_default(),
+                        r.get("path").and_then(|v| v.as_str()).unwrap_or("")
+                    );
+                }
                 let _ = writeln!(
-                    w,
-                    "{:+}\t{}\t{}\t{}",
-                    r.get("delta").and_then(|v| v.as_i64()).unwrap_or(0),
-                    r.get("size").map(|v| v.to_string()).unwrap_or_default(),
-                    r.get("hits").map(|v| v.to_string()).unwrap_or_default(),
-                    r.get("path").and_then(|v| v.as_str()).unwrap_or("")
+                    err,
+                    "# events={} overflow={} seconds={}",
+                    events_n,
+                    if overflow { "True" } else { "False" },
+                    py_fstr(secs)
                 );
-            }
-            let _ = writeln!(
-                err,
-                "# events={} overflow={} seconds={}",
-                events_n,
-                if overflow { "True" } else { "False" },
-                py_fstr(secs)
-            );
-        });
+            },
+        );
         Ok(0)
     }
 }

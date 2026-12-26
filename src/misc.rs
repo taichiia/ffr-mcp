@@ -15,11 +15,27 @@ pub fn cmd_open(a: &Args, cx: &mut Ctx) -> CmdResult {
         use std::ffi::c_void;
         #[link(name = "shell32")]
         extern "system" {
-            fn ShellExecuteW(hwnd: *mut c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                op: *const u16,
+                file: *const u16,
+                params: *const u16,
+                dir: *const u16,
+                show: i32,
+            ) -> isize;
         }
         let wt: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
         let wo: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), wo.as_ptr(), wt.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        let r = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wo.as_ptr(),
+                wt.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
         if r <= 32 {
             return Err(format!("ff open: ShellExecuteW failed (code {})", r));
         }
@@ -49,13 +65,20 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
     // security: http(s) only, and never let the URL be parsed as curl options
     let lower = url.trim().to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err(format!("ff fetch: URL must start with http:// or https:// (got '{}')", url));
+        return Err(format!(
+            "ff fetch: URL must start with http:// or https:// (got '{}')",
+            url
+        ));
     }
     let timeout = a.float_or("timeout", 30.0);
     let out = a.opt_str("out");
     let headers = a.list("header");
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut c = Command::new(curl);
+    let curl = if cfg!(windows) {
+        crate::util::sys32_path("curl.exe")
+    } else {
+        "curl".to_string()
+    };
+    let mut c = Command::new(&curl);
     c.arg("-sS")
         .arg("-L")
         .arg("--proto")
@@ -74,7 +97,9 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
     c.arg("--").arg(&url);
     if let Some(o) = &out {
-        let st = c.status().map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
+        let st = c
+            .status()
+            .map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
         let code = st.code().unwrap_or(-1);
         if code == 0 {
             let sz = std::fs::metadata(o).map(|m| m.len()).unwrap_or(0);
@@ -84,7 +109,9 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
             Err(format!("ff fetch: curl exited with code {}", code))
         }
     } else {
-        let o = c.output().map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
+        let o = c
+            .output()
+            .map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
         let _ = cx.out.write_all(&o.stdout);
         let _ = cx.err.write_all(&o.stderr);
         Ok(o.status.code().unwrap_or(-1))
@@ -100,49 +127,88 @@ pub fn cmd_schedule(_a: &Args, cx: &mut Ctx) -> CmdResult {
 
 #[cfg(windows)]
 pub fn cmd_schedule(a: &Args, cx: &mut Ctx) -> CmdResult {
+    let schtasks = crate::util::sys32_path("schtasks.exe");
     let action = a.str("action");
     let name = a.str("name");
-    let tname = if name.is_empty() { String::new() } else { format!("ff-{}", name) };
+    let tname = if name.is_empty() {
+        String::new()
+    } else {
+        format!("ff-{}", name)
+    };
     match action.as_str() {
         "list" => {
-            let o = Command::new("schtasks.exe").args(["/Query", "/FO", "CSV", "/NH"]).output()
+            let o = Command::new(&schtasks)
+                .args(["/Query", "/FO", "CSV", "/NH"])
+                .output()
                 .map_err(|e| format!("ff schedule: schtasks failed: {}", e))?;
             let text = String::from_utf8_lossy(&o.stdout).into_owned();
             for line in text.lines() {
-                if !line.contains("\"\\ff-") && !line.contains("\\ff-") { continue; }
-                let cols: Vec<String> = line.split("\",\"").map(|s| s.trim_matches('"').to_string()).collect();
+                if !line.contains("\"\\ff-") && !line.contains("\\ff-") {
+                    continue;
+                }
+                let cols: Vec<String> = line
+                    .split("\",\"")
+                    .map(|s| s.trim_matches('"').to_string())
+                    .collect();
                 if cols.len() >= 2 {
                     let nm = cols[0].trim_start_matches('\\').to_string();
-                    let _ = writeln!(cx.out, "{}\t{}\t{}", nm, cols[1], cols.get(2).map(|s| s.as_str()).unwrap_or(""));
+                    let _ = writeln!(
+                        cx.out,
+                        "{}\t{}\t{}",
+                        nm,
+                        cols[1],
+                        cols.get(2).map(|s| s.as_str()).unwrap_or("")
+                    );
                 }
             }
             Ok(0)
         }
         "add" => {
-            if tname.is_empty() { return Err("ff schedule add: need a NAME".to_string()); }
+            if tname.is_empty() {
+                return Err("ff schedule add: need a NAME".to_string());
+            }
             let at = a.str("at");
-            if at.is_empty() { return Err("ff schedule add: need --at HH:MM".to_string()); }
+            if at.is_empty() {
+                return Err("ff schedule add: need --at HH:MM".to_string());
+            }
             let cmd = a.str("cmd");
-            if cmd.is_empty() { return Err("ff schedule add: need --cmd \"...\"".to_string()); }
-            let mut c = Command::new("schtasks.exe");
+            if cmd.is_empty() {
+                return Err("ff schedule add: need --cmd \"...\"".to_string());
+            }
+            let mut c = Command::new(&schtasks);
             c.arg("/Create").arg("/F").arg("/TN").arg(&tname);
-            if a.flag("daily") { c.arg("/SC").arg("DAILY"); } else { c.arg("/SC").arg("ONCE"); }
+            if a.flag("daily") {
+                c.arg("/SC").arg("DAILY");
+            } else {
+                c.arg("/SC").arg("ONCE");
+            }
             c.arg("/ST").arg(&at);
-            if let Some(d) = a.opt_str("date") { c.arg("/SD").arg(d); }
+            if let Some(d) = a.opt_str("date") {
+                c.arg("/SD").arg(d);
+            }
             c.arg("/TR").arg(&cmd);
-            let o = c.output().map_err(|e| format!("ff schedule: schtasks failed: {}", e))?;
-            let _ = cx.out.write_all(&o.stdout);
-            let _ = cx.err.write_all(&o.stderr);
-            Ok(o.status.code().unwrap_or(-1))
-        }
-        "del" | "delete" => {
-            if tname.is_empty() { return Err("ff schedule del: need a NAME".to_string()); }
-            let o = Command::new("schtasks.exe").args(["/Delete", "/TN", &tname, "/F"]).output()
+            let o = c
+                .output()
                 .map_err(|e| format!("ff schedule: schtasks failed: {}", e))?;
             let _ = cx.out.write_all(&o.stdout);
             let _ = cx.err.write_all(&o.stderr);
             Ok(o.status.code().unwrap_or(-1))
         }
-        other => Err(format!("ff schedule: unknown action '{}' (list|add|del)", other)),
+        "del" | "delete" => {
+            if tname.is_empty() {
+                return Err("ff schedule del: need a NAME".to_string());
+            }
+            let o = Command::new(&schtasks)
+                .args(["/Delete", "/TN", &tname, "/F"])
+                .output()
+                .map_err(|e| format!("ff schedule: schtasks failed: {}", e))?;
+            let _ = cx.out.write_all(&o.stdout);
+            let _ = cx.err.write_all(&o.stderr);
+            Ok(o.status.code().unwrap_or(-1))
+        }
+        other => Err(format!(
+            "ff schedule: unknown action '{}' (list|add|del)",
+            other
+        )),
     }
 }

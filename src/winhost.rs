@@ -100,18 +100,60 @@ pub mod imp {
     #[link(name = "wevtapi")]
     extern "system" {
         fn EvtQuery(session: HANDLE, path: *const u16, query: *const u16, flags: u32) -> HANDLE;
-        fn EvtNext(results: HANDLE, count: u32, events: *mut HANDLE, timeout: u32, flags: u32, returned: *mut u32) -> i32;
+        fn EvtNext(
+            results: HANDLE,
+            count: u32,
+            events: *mut HANDLE,
+            timeout: u32,
+            flags: u32,
+            returned: *mut u32,
+        ) -> i32;
         fn EvtClose(h: HANDLE) -> i32;
-        fn EvtRender(ctx: HANDLE, ev: HANDLE, flags: u32, size: u32, buf: *mut c_void, used: *mut u32, props: *mut u32) -> i32;
-        fn EvtGetPublisherMetadataProperty(pubm: HANDLE, prop: u32, flags: u32, size: u32, buf: *mut c_void, used: *mut u32) -> i32;
-        fn EvtOpenPublisherMetadata(session: HANDLE, pubid: *const u16, logfile: *const u16, locale: u32, flags: u32) -> HANDLE;
-        fn EvtFormatMessage(pubm: HANDLE, ev: HANDLE, msgid: u32, count: u32, names: *const c_void, flags: u32, size: u32, buf: *mut u16, used: *mut u32) -> i32;
+        fn EvtRender(
+            ctx: HANDLE,
+            ev: HANDLE,
+            flags: u32,
+            size: u32,
+            buf: *mut c_void,
+            used: *mut u32,
+            props: *mut u32,
+        ) -> i32;
+        fn EvtGetPublisherMetadataProperty(
+            pubm: HANDLE,
+            prop: u32,
+            flags: u32,
+            size: u32,
+            buf: *mut c_void,
+            used: *mut u32,
+        ) -> i32;
+        fn EvtOpenPublisherMetadata(
+            session: HANDLE,
+            pubid: *const u16,
+            logfile: *const u16,
+            locale: u32,
+            flags: u32,
+        ) -> HANDLE;
+        fn EvtFormatMessage(
+            pubm: HANDLE,
+            ev: HANDLE,
+            msgid: u32,
+            count: u32,
+            names: *const c_void,
+            flags: u32,
+            size: u32,
+            buf: *mut u16,
+            used: *mut u32,
+        ) -> i32;
     }
 
     pub fn cmd_eventlog(a: &Args, cx: &mut Ctx) -> CmdResult {
         let log = {
             let l = a.str("log");
-            if l.is_empty() { "Application".to_string() } else { l }
+            if l.is_empty() {
+                "Application".to_string()
+            } else {
+                l
+            }
         };
         // xpath: *[System[(EventID=N)]] or *[System[TimeCreated[timediff(@SystemTime) <= ms]]]
         let mut conds: Vec<String> = Vec::new();
@@ -123,11 +165,18 @@ pub mod imp {
         }
         if let Some(since) = a.opt_str("since") {
             let ts = crate::util::parse_since(&since)?;
-            let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
             let diff = (now_ms - (ts as i64) * 1000).max(0);
             conds.push(format!("TimeCreated[timediff(@SystemTime) <= {}]", diff));
         }
-        let xpath = if conds.is_empty() { "*".to_string() } else { format!("*[System[{}]]", conds.join(" and ")) };
+        let xpath = if conds.is_empty() {
+            "*".to_string()
+        } else {
+            format!("*[System[{}]]", conds.join(" and "))
+        };
         let flags: u32 = 0x00000200 | 0x00000001; // EvtQueryReverseDirection (newest first) | EvtQueryChannelPath
         let wpath = w(&log);
         let wquery = w(&xpath);
@@ -154,19 +203,47 @@ pub mod imp {
                     let mut used: u32 = 0;
                     let mut props: u32 = 0;
                     // first call with size 0 -> ERROR_INSUFFICIENT_BUFFER (122), size filled
-                    unsafe { EvtRender(std::ptr::null_mut(), ev, 1 /*EVENT_XML*/, 0, std::ptr::null_mut(), &mut used, &mut props) };
+                    unsafe {
+                        EvtRender(
+                            std::ptr::null_mut(),
+                            ev,
+                            1, /*EVENT_XML*/
+                            0,
+                            std::ptr::null_mut(),
+                            &mut used,
+                            &mut props,
+                        )
+                    };
                     size = used + 2;
                     let mut buf = vec![0u8; size as usize];
-                    let r = unsafe { EvtRender(std::ptr::null_mut(), ev, 1, size, buf.as_mut_ptr() as *mut c_void, &mut used, &mut props) };
-                    let xml = if r != 0 { String::from_utf16_lossy(&utf16_from_bytes(&buf[..used as usize])) } else { String::new() };
+                    let r = unsafe {
+                        EvtRender(
+                            std::ptr::null_mut(),
+                            ev,
+                            1,
+                            size,
+                            buf.as_mut_ptr() as *mut c_void,
+                            &mut used,
+                            &mut props,
+                        )
+                    };
+                    let xml = if r != 0 {
+                        String::from_utf16_lossy(&utf16_from_bytes(&buf[..used as usize]))
+                    } else {
+                        String::new()
+                    };
                     let (rec, tm, lvl, eid, prov, ch) = parse_event_xml(&xml);
                     let mut msg = String::new();
                     if a.flag("messages") {
                         msg = format_message(ev, &prov);
                     }
                     rows.push(obj(vec![
-                        ("time", vs_owned(tm)), ("record", Value::Number(rec.into())), ("event_id", jnum_i(eid)),
-                        ("level", jnum_i(lvl)), ("provider", vs_owned(prov)), ("channel", vs_owned(ch)),
+                        ("time", vs_owned(tm)),
+                        ("record", Value::Number(rec.into())),
+                        ("event_id", jnum_i(eid)),
+                        ("level", jnum_i(lvl)),
+                        ("provider", vs_owned(prov)),
+                        ("channel", vs_owned(ch)),
                         ("message", vs_owned(msg.clone())),
                     ]));
                 }
@@ -191,7 +268,15 @@ pub mod imp {
                 if msg.is_empty() {
                     let _ = writeln!(cx.out, "{}\t{}\t{}\t{}", t, eid, lvl, prov);
                 } else {
-                    let _ = writeln!(cx.out, "{}\t{}\t{}\t{}\t{}", t, eid, lvl, prov, msg.replace('\n', " "));
+                    let _ = writeln!(
+                        cx.out,
+                        "{}\t{}\t{}\t{}\t{}",
+                        t,
+                        eid,
+                        lvl,
+                        prov,
+                        msg.replace('\n', " ")
+                    );
                 }
             }
         }
@@ -235,9 +320,15 @@ pub mod imp {
             Some(i) => &xml[i..],
             None => xml,
         };
-        let rec = tag_text(sys, "EventRecordID").and_then(|s| s.parse().ok()).unwrap_or(0);
-        let eid = tag_text(sys, "EventID").and_then(|s| s.parse().ok()).unwrap_or(0);
-        let lvl = tag_text(sys, "Level").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let rec = tag_text(sys, "EventRecordID")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let eid = tag_text(sys, "EventID")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let lvl = tag_text(sys, "Level")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         let tm = tag_attr(sys, "TimeCreated", "SystemTime").unwrap_or_default();
         let prov = tag_attr(sys, "Provider", "Name").unwrap_or_default();
         let ch = tag_text(sys, "Channel").unwrap_or_default();
@@ -247,22 +338,45 @@ pub mod imp {
     fn format_message(ev: HANDLE, provider: &str) -> String {
         unsafe {
             let wp = w(provider);
-            let pubm = EvtOpenPublisherMetadata(std::ptr::null_mut(), wp.as_ptr(), std::ptr::null(), 0, 0);
+            let pubm =
+                EvtOpenPublisherMetadata(std::ptr::null_mut(), wp.as_ptr(), std::ptr::null(), 0, 0);
             if pubm.is_null() {
                 return String::new();
             }
             let mut used: u32 = 0;
             // EvtFormatMessage(Event=1): first call with size 0 gets required size (error 15029/~ERROR_INSUFFICIENT_BUFFER)
-            let _ = EvtFormatMessage(pubm, ev, 0, 0, std::ptr::null(), 1, 0, std::ptr::null_mut(), &mut used);
+            let _ = EvtFormatMessage(
+                pubm,
+                ev,
+                0,
+                0,
+                std::ptr::null(),
+                1,
+                0,
+                std::ptr::null_mut(),
+                &mut used,
+            );
             if used == 0 {
                 EvtClose(pubm);
                 return String::new();
             }
             let mut buf = vec![0u16; used as usize + 2];
-            let r = EvtFormatMessage(pubm, ev, 0, 0, std::ptr::null(), 1, buf.len() as u32, buf.as_mut_ptr(), &mut used);
+            let r = EvtFormatMessage(
+                pubm,
+                ev,
+                0,
+                0,
+                std::ptr::null(),
+                1,
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                &mut used,
+            );
             let s = if r != 0 {
                 // `used` includes the terminating NUL(s); trim them.
-                String::from_utf16_lossy(&buf[..used as usize]).trim_end_matches('\0').to_string()
+                String::from_utf16_lossy(&buf[..used as usize])
+                    .trim_end_matches('\0')
+                    .to_string()
             } else {
                 String::new()
             };
@@ -279,12 +393,25 @@ pub mod imp {
         fn OpenSCManagerW(machine: *const u16, db: *const u16, access: u32) -> HANDLE;
         fn OpenServiceW(scm: HANDLE, name: *const u16, access: u32) -> HANDLE;
         fn EnumServicesStatusExW(
-            scm: HANDLE, info_level: i32, svc_type: u32, svc_state: u32,
-            buf: *mut u8, buf_size: u32, needed: *mut u32, returned: *mut u32,
-            resume: *mut u32, group: *const u16,
+            scm: HANDLE,
+            info_level: i32,
+            svc_type: u32,
+            svc_state: u32,
+            buf: *mut u8,
+            buf_size: u32,
+            needed: *mut u32,
+            returned: *mut u32,
+            resume: *mut u32,
+            group: *const u16,
         ) -> i32;
         fn QueryServiceConfigW(svc: HANDLE, cfg: *mut u8, size: u32, needed: *mut u32) -> i32;
-        fn QueryServiceStatusEx(svc: HANDLE, level: i32, buf: *mut u8, size: u32, needed: *mut u32) -> i32;
+        fn QueryServiceStatusEx(
+            svc: HANDLE,
+            level: i32,
+            buf: *mut u8,
+            size: u32,
+            needed: *mut u32,
+        ) -> i32;
         fn CloseServiceHandle(h: HANDLE) -> i32;
     }
 
@@ -324,13 +451,24 @@ pub mod imp {
 
     fn state_name(s: u32) -> &'static str {
         match s {
-            1 => "stopped", 2 => "start_pending", 3 => "stop_pending", 4 => "running",
-            5 => "continue_pending", 6 => "pause_pending", 7 => "paused", _ => "unknown",
+            1 => "stopped",
+            2 => "start_pending",
+            3 => "stop_pending",
+            4 => "running",
+            5 => "continue_pending",
+            6 => "pause_pending",
+            7 => "paused",
+            _ => "unknown",
         }
     }
     fn start_name(s: u32) -> &'static str {
         match s {
-            0 => "boot", 1 => "system", 2 => "auto", 3 => "manual", 4 => "disabled", _ => "unknown",
+            0 => "boot",
+            1 => "system",
+            2 => "auto",
+            3 => "manual",
+            4 => "disabled",
+            _ => "unknown",
         }
     }
 
@@ -338,19 +476,35 @@ pub mod imp {
         let json = a.flag("json");
         let filter = a.str("filter").to_lowercase();
         let keys = [
-            ("HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "hkcu_run"),
-            ("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "hklm_run"),
-            ("HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run", "hklm_run32"),
+            (
+                "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "hkcu_run",
+            ),
+            (
+                "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "hklm_run",
+            ),
+            (
+                "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "hklm_run32",
+            ),
         ];
         let mut rows: Vec<Value> = Vec::new();
         for &(kpath, origin) in &keys {
             if let Ok(h) = crate::winreg::imp::open_key(kpath) {
                 for (name, ty, data) in crate::winreg::imp::enum_values(h, 500) {
                     let cmd = crate::winreg::imp::fmt_data(ty, &data);
-                    if !filter.is_empty() && !name.to_lowercase().contains(&filter) && !cmd.to_lowercase().contains(&filter) {
+                    if !filter.is_empty()
+                        && !name.to_lowercase().contains(&filter)
+                        && !cmd.to_lowercase().contains(&filter)
+                    {
                         continue;
                     }
-                    rows.push(obj(vec![("name", vs_owned(name)), ("cmd", vs_owned(cmd)), ("source", vs_owned(origin.into()))]));
+                    rows.push(obj(vec![
+                        ("name", vs_owned(name)),
+                        ("cmd", vs_owned(cmd)),
+                        ("source", vs_owned(origin.into())),
+                    ]));
                 }
                 crate::winreg::imp::close_key(h);
             }
@@ -362,10 +516,13 @@ pub mod imp {
         } else {
             let _ = writeln!(cx.out, "name\tsource\tcmd");
             for r in &rows {
-                let _ = writeln!(cx.out, "{}\t{}\t{}",
+                let _ = writeln!(
+                    cx.out,
+                    "{}\t{}\t{}",
                     r.get("name").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("source").and_then(|v| v.as_str()).unwrap_or(""),
-                    r.get("cmd").and_then(|v| v.as_str()).unwrap_or(""));
+                    r.get("cmd").and_then(|v| v.as_str()).unwrap_or("")
+                );
             }
         }
         Ok(0)
@@ -375,9 +532,18 @@ pub mod imp {
         if a.flag("startup") {
             return svc_startup(a, cx);
         }
-        let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), 0x0001 | 0x0004 /*CONNECT|ENUMERATE*/) };
+        let scm = unsafe {
+            OpenSCManagerW(
+                std::ptr::null(),
+                std::ptr::null(),
+                0x0001 | 0x0004, /*CONNECT|ENUMERATE*/
+            )
+        };
         if scm.is_null() {
-            return Err(format!("ff svc: OpenSCManager failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "ff svc: OpenSCManager failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let filter = a.str("filter").to_lowercase();
         let state_want = a.str("state").to_lowercase();
@@ -390,7 +556,18 @@ pub mod imp {
         let mut pending: Vec<(String, String, String, u32)> = Vec::new();
         loop {
             let ok = unsafe {
-                EnumServicesStatusExW(scm, 0 /*SC_ENUM_PROCESS_INFO*/, 0x30 /*WIN32*/, 0x3 /*STATE_ALL*/, buf.as_mut_ptr(), buf.len() as u32, &mut needed, &mut returned, &mut resume, std::ptr::null())
+                EnumServicesStatusExW(
+                    scm,
+                    0,    /*SC_ENUM_PROCESS_INFO*/
+                    0x30, /*WIN32*/
+                    0x3,  /*STATE_ALL*/
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut needed,
+                    &mut returned,
+                    &mut resume,
+                    std::ptr::null(),
+                )
             };
             if ok == 0 && needed as usize > buf.len() {
                 // grow buffer and restart enumeration from the top (we did not consume partial results)
@@ -412,7 +589,10 @@ pub mod imp {
                 let st = rec.status;
                 let name = cstr_wide(name_ptr);
                 let disp = cstr_wide(disp_ptr);
-                if !filter.is_empty() && !name.to_lowercase().contains(&filter) && !disp.to_lowercase().contains(&filter) {
+                if !filter.is_empty()
+                    && !name.to_lowercase().contains(&filter)
+                    && !disp.to_lowercase().contains(&filter)
+                {
                     continue;
                 }
                 if only_running && st.current_state != 4 {
@@ -423,7 +603,12 @@ pub mod imp {
                 }
                 // Config (start/path/account) needs one OpenServiceW + QueryServiceConfigW
                 // round trip per service; fetch those after enumeration, in parallel.
-                pending.push((name, disp, state_name(st.current_state).to_string(), st.process_id));
+                pending.push((
+                    name,
+                    disp,
+                    state_name(st.current_state).to_string(),
+                    st.process_id,
+                ));
             }
             if ok == 0 || resume == 0 {
                 break;
@@ -432,14 +617,17 @@ pub mod imp {
         // Parallel per-service config fetch (threads open their own SCM handles).
         let n = pending.len();
         let mut cfgs: Vec<(u32, String, String)> = vec![(0, String::new(), String::new()); n];
-        let ncpu = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+        let ncpu = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
         if n >= 8 && ncpu >= 2 {
             let nthr = ncpu.min(8);
             let chunk = (n + nthr - 1) / nthr;
             std::thread::scope(|scope| {
                 for (pin, cout) in pending.chunks(chunk).zip(cfgs.chunks_mut(chunk)) {
                     scope.spawn(move || {
-                        let scm2 = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), 0x0001) };
+                        let scm2 =
+                            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), 0x0001) };
                         if scm2.is_null() {
                             return;
                         }
@@ -451,9 +639,22 @@ pub mod imp {
                             }
                             let mut cbuf = vec![0u8; 8192];
                             let mut cneed: u32 = 0;
-                            if unsafe { QueryServiceConfigW(svc, cbuf.as_mut_ptr(), cbuf.len() as u32, &mut cneed) } != 0 {
-                                let cfg = unsafe { &*(cbuf.as_ptr() as *const QueryserviceconfigW) };
-                                cout[i] = (cfg.start_type, cstr_wide(cfg.binary_path_name), cstr_wide(cfg.service_start_name));
+                            if unsafe {
+                                QueryServiceConfigW(
+                                    svc,
+                                    cbuf.as_mut_ptr(),
+                                    cbuf.len() as u32,
+                                    &mut cneed,
+                                )
+                            } != 0
+                            {
+                                let cfg =
+                                    unsafe { &*(cbuf.as_ptr() as *const QueryserviceconfigW) };
+                                cout[i] = (
+                                    cfg.start_type,
+                                    cstr_wide(cfg.binary_path_name),
+                                    cstr_wide(cfg.service_start_name),
+                                );
                             }
                             unsafe { CloseServiceHandle(svc) };
                         }
@@ -470,9 +671,16 @@ pub mod imp {
                 }
                 let mut cbuf = vec![0u8; 8192];
                 let mut cneed: u32 = 0;
-                if unsafe { QueryServiceConfigW(svc, cbuf.as_mut_ptr(), cbuf.len() as u32, &mut cneed) } != 0 {
+                if unsafe {
+                    QueryServiceConfigW(svc, cbuf.as_mut_ptr(), cbuf.len() as u32, &mut cneed)
+                } != 0
+                {
                     let cfg = unsafe { &*(cbuf.as_ptr() as *const QueryserviceconfigW) };
-                    cfgs[i] = (cfg.start_type, cstr_wide(cfg.binary_path_name), cstr_wide(cfg.service_start_name));
+                    cfgs[i] = (
+                        cfg.start_type,
+                        cstr_wide(cfg.binary_path_name),
+                        cstr_wide(cfg.service_start_name),
+                    );
                 }
                 unsafe { CloseServiceHandle(svc) };
             }
@@ -482,9 +690,13 @@ pub mod imp {
         for (i, p) in pending.iter().enumerate() {
             let (start, path, acct) = &cfgs[i];
             rows.push(obj(vec![
-                ("name", vs_owned(p.0.clone())), ("display", vs_owned(p.1.clone())), ("state", vs_owned(p.2.clone())),
-                ("start", vs_owned(start_name(*start).into())), ("pid", jnum_u(p.3 as u64)),
-                ("path", vs_owned(path.clone())), ("account", vs_owned(acct.clone())),
+                ("name", vs_owned(p.0.clone())),
+                ("display", vs_owned(p.1.clone())),
+                ("state", vs_owned(p.2.clone())),
+                ("start", vs_owned(start_name(*start).into())),
+                ("pid", jnum_u(p.3 as u64)),
+                ("path", vs_owned(path.clone())),
+                ("account", vs_owned(acct.clone())),
             ]));
         }
         if json {
@@ -494,12 +706,15 @@ pub mod imp {
         } else {
             let _ = writeln!(cx.out, "name\tstate\tstart\tpid\tdisplay");
             for r in &rows {
-                let _ = writeln!(cx.out, "{}\t{}\t{}\t{}\t{}",
+                let _ = writeln!(
+                    cx.out,
+                    "{}\t{}\t{}\t{}\t{}",
                     r.get("name").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("state").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("start").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
-                    r.get("display").and_then(|v| v.as_str()).unwrap_or(""));
+                    r.get("display").and_then(|v| v.as_str()).unwrap_or("")
+                );
             }
         }
         Ok(0)
@@ -513,7 +728,9 @@ pub mod imp {
         unsafe {
             while *p.add(n) != 0 {
                 n += 1;
-                if n > 32768 { break; }
+                if n > 32768 {
+                    break;
+                }
             }
             String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
         }
@@ -524,7 +741,14 @@ pub mod imp {
     // ======================================================================= //
     #[link(name = "iphlpapi")]
     extern "system" {
-        fn GetExtendedTcpTable(table: *mut u8, size: *mut u32, order: i32, af: u32, table_class: u32, reserved: u32) -> u32;
+        fn GetExtendedTcpTable(
+            table: *mut u8,
+            size: *mut u32,
+            order: i32,
+            af: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
     }
 
     fn ipv4_str(addr: u32) -> String {
@@ -544,7 +768,11 @@ pub mod imp {
 
     pub fn cmd_net(a: &Args, cx: &mut Ctx) -> CmdResult {
         let json = a.flag("json");
-        let want = if a.flag("listen") { "listen".to_string() } else { String::new() };
+        let want = if a.flag("listen") {
+            "listen".to_string()
+        } else {
+            String::new()
+        };
         let pid_filter = a.opt_i("pid");
         // TCP_TABLE_OWNER_PID_LISTENER = 3 ; TCP_TABLE_OWNER_PID_ALL = 5 ; AF_INET = 2
         let mut rows: Vec<Value> = Vec::new();
@@ -558,7 +786,8 @@ pub mod imp {
             unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, 2, class, 0) };
             if size > 0 {
                 let mut buf = vec![0u8; size as usize + 64];
-                let rc = unsafe { GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, 2, class, 0) };
+                let rc =
+                    unsafe { GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, 2, class, 0) };
                 if rc == 0 {
                     let n = unsafe { *(buf.as_ptr() as *const u32) } as usize;
                     let base = unsafe { buf.as_ptr().add(4) };
@@ -573,17 +802,40 @@ pub mod imp {
                         let raddr = ipv4_str(g(12));
                         let rport = u16::from_be((g(16) & 0xffff) as u16);
                         let pid = g(20);
-                        if let Some(pf) = pid_filter { if pid as i64 != pf { continue; } }
+                        if let Some(pf) = pid_filter {
+                            if pid as i64 != pf {
+                                continue;
+                            }
+                        }
                         let st = match state {
-                            1 => "established", 2 => "listen", 3 => "syn_sent", 4 => "syn_rcvd", 5 => "fin_wait1", 6 => "fin_wait2",
-                            7 => "time_wait", 8 => "close", 9 => "close_wait", 10 => "last_ack", 11 => "closing", 12 => "delete_tcb", _ => "-",
+                            1 => "established",
+                            2 => "listen",
+                            3 => "syn_sent",
+                            4 => "syn_rcvd",
+                            5 => "fin_wait1",
+                            6 => "fin_wait2",
+                            7 => "time_wait",
+                            8 => "close",
+                            9 => "close_wait",
+                            10 => "last_ack",
+                            11 => "closing",
+                            12 => "delete_tcb",
+                            _ => "-",
                         };
-                        if kind == "listen" && state != 2 { continue; }
-                        if kind == "conn" && state == 2 { continue; } // listeners already listed by class 3
+                        if kind == "listen" && state != 2 {
+                            continue;
+                        }
+                        if kind == "conn" && state == 2 {
+                            continue;
+                        } // listeners already listed by class 3
                         rows.push(obj(vec![
-                            ("proto", vs_owned("tcp".into())), ("kind", vs_owned(kind.into())), ("state", vs_owned(st.into())),
-                            ("local", vs_owned(format!("{}:{}", laddr, lport))), ("remote", vs_owned(format!("{}:{}", raddr, rport))),
-                            ("pid", jnum_u(pid as u64)), ("proc", vs_owned(proc_name(pid))),
+                            ("proto", vs_owned("tcp".into())),
+                            ("kind", vs_owned(kind.into())),
+                            ("state", vs_owned(st.into())),
+                            ("local", vs_owned(format!("{}:{}", laddr, lport))),
+                            ("remote", vs_owned(format!("{}:{}", raddr, rport))),
+                            ("pid", jnum_u(pid as u64)),
+                            ("proc", vs_owned(proc_name(pid))),
                         ]));
                     }
                 }
@@ -594,7 +846,8 @@ pub mod imp {
             unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size6, 0, 23, class, 0) };
             if size6 > 0 {
                 let mut buf6 = vec![0u8; size6 as usize + 64];
-                let rc6 = unsafe { GetExtendedTcpTable(buf6.as_mut_ptr(), &mut size6, 0, 23, class, 0) };
+                let rc6 =
+                    unsafe { GetExtendedTcpTable(buf6.as_mut_ptr(), &mut size6, 0, 23, class, 0) };
                 if rc6 == 0 {
                     let n6 = unsafe { *(buf6.as_ptr() as *const u32) } as usize;
                     let base6 = unsafe { buf6.as_ptr().add(4) };
@@ -616,19 +869,42 @@ pub mod imp {
                         let rport = u16::from_be((g(44) & 0xffff) as u16);
                         let state = g(48);
                         let pid = g(52);
-                        if let Some(pf) = pid_filter { if pid as i64 != pf { continue; } }
+                        if let Some(pf) = pid_filter {
+                            if pid as i64 != pf {
+                                continue;
+                            }
+                        }
                         let st = match state {
-                            1 => "established", 2 => "listen", 3 => "syn_sent", 4 => "syn_rcvd", 5 => "fin_wait1", 6 => "fin_wait2",
-                            7 => "time_wait", 8 => "close", 9 => "close_wait", 10 => "last_ack", 11 => "closing", 12 => "delete_tcb", _ => "-",
+                            1 => "established",
+                            2 => "listen",
+                            3 => "syn_sent",
+                            4 => "syn_rcvd",
+                            5 => "fin_wait1",
+                            6 => "fin_wait2",
+                            7 => "time_wait",
+                            8 => "close",
+                            9 => "close_wait",
+                            10 => "last_ack",
+                            11 => "closing",
+                            12 => "delete_tcb",
+                            _ => "-",
                         };
-                        if kind == "listen" && state != 2 { continue; }
-                        if kind == "conn" && state == 2 { continue; }
+                        if kind == "listen" && state != 2 {
+                            continue;
+                        }
+                        if kind == "conn" && state == 2 {
+                            continue;
+                        }
                         let la = ipv6_str(&lb, lscope);
                         let ra = ipv6_str(&rb, rscope);
                         rows.push(obj(vec![
-                            ("proto", vs_owned("tcp".into())), ("kind", vs_owned(kind.into())), ("state", vs_owned(st.into())),
-                            ("local", vs_owned(format!("[{}]:{}", la, lport))), ("remote", vs_owned(format!("[{}]:{}", ra, rport))),
-                            ("pid", jnum_u(pid as u64)), ("proc", vs_owned(proc_name(pid))),
+                            ("proto", vs_owned("tcp".into())),
+                            ("kind", vs_owned(kind.into())),
+                            ("state", vs_owned(st.into())),
+                            ("local", vs_owned(format!("[{}]:{}", la, lport))),
+                            ("remote", vs_owned(format!("[{}]:{}", ra, rport))),
+                            ("pid", jnum_u(pid as u64)),
+                            ("proc", vs_owned(proc_name(pid))),
                         ]));
                     }
                 }
@@ -640,13 +916,16 @@ pub mod imp {
         } else {
             let _ = writeln!(cx.out, "proto\tstate\tlocal\tremote\tpid\tproc");
             for r in &rows {
-                let _ = writeln!(cx.out, "{}\t{}\t{}\t{}\t{}\t{}",
+                let _ = writeln!(
+                    cx.out,
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     r.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("state").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("local").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("remote").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
-                    r.get("proc").and_then(|v| v.as_str()).unwrap_or(""));
+                    r.get("proc").and_then(|v| v.as_str()).unwrap_or("")
+                );
             }
         }
         Ok(0)
@@ -662,7 +941,12 @@ pub mod imp {
         fn GlobalMemoryStatusEx(m: *mut MemoryStatusEx) -> i32;
         fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
         fn GetComputerNameExW(nt: i32, buf: *mut u16, size: *mut u32) -> i32;
-        fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            avail: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
     }
     #[link(name = "psapi")]
     extern "system" {
@@ -709,8 +993,22 @@ pub mod imp {
     extern "system" {
         fn RmStartSession(session: *mut u32, flags: u32, key: *mut u16) -> u32;
         fn RmEndSession(session: u32) -> u32;
-        fn RmRegisterResources(session: u32, nfiles: u32, files: *const *const u16, napps: u32, apps: *const c_void, nsvc: u32, svc: *const c_void) -> u32;
-        fn RmGetList(session: u32, needed: *mut u32, returned: *mut u32, info: *mut c_void, reasons: *mut u32) -> u32;
+        fn RmRegisterResources(
+            session: u32,
+            nfiles: u32,
+            files: *const *const u16,
+            napps: u32,
+            apps: *const c_void,
+            nsvc: u32,
+            svc: *const c_void,
+        ) -> u32;
+        fn RmGetList(
+            session: u32,
+            needed: *mut u32,
+            returned: *mut u32,
+            info: *mut c_void,
+            reasons: *mut u32,
+        ) -> u32;
     }
 
     #[repr(C)]
@@ -735,14 +1033,37 @@ pub mod imp {
         let mut session: u32 = 0;
         let mut key = [0u16; 33];
         let rc = unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) };
-        if rc != 0 { return Err(format!("ff handles: RmStartSession failed ({})", rc)); }
+        if rc != 0 {
+            return Err(format!("ff handles: RmStartSession failed ({})", rc));
+        }
         let files = [wp.as_ptr()];
-        let rc = unsafe { RmRegisterResources(session, 1, files.as_ptr(), 0, std::ptr::null(), 0, std::ptr::null()) };
-        if rc != 0 { unsafe { RmEndSession(session) }; return Err(format!("ff handles: RmRegisterResources failed ({})", rc)); }
+        let rc = unsafe {
+            RmRegisterResources(
+                session,
+                1,
+                files.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            unsafe { RmEndSession(session) };
+            return Err(format!("ff handles: RmRegisterResources failed ({})", rc));
+        }
         let mut needed: u32 = 0;
         let mut returned: u32 = 0;
         let mut reasons: u32 = 0;
-        let mut rc = unsafe { RmGetList(session, &mut needed, &mut returned, std::ptr::null_mut(), &mut reasons) };
+        let mut rc = unsafe {
+            RmGetList(
+                session,
+                &mut needed,
+                &mut returned,
+                std::ptr::null_mut(),
+                &mut reasons,
+            )
+        };
         let n = needed as usize;
         let mut infos: Vec<RmUniqueProcess> = Vec::new();
         if n > 0 {
@@ -750,15 +1071,31 @@ pub mod imp {
             let mut buf = vec![0u8; sz];
             // pnProcInfo (3rd arg) is in/out: must hold the array capacity on the 2nd call.
             returned = n as u32;
-            rc = unsafe { RmGetList(session, &mut needed, &mut returned, buf.as_mut_ptr() as *mut c_void, &mut reasons) };
+            rc = unsafe {
+                RmGetList(
+                    session,
+                    &mut needed,
+                    &mut returned,
+                    buf.as_mut_ptr() as *mut c_void,
+                    &mut reasons,
+                )
+            };
             if rc == 0 {
                 for i in 0..returned as usize {
-                    let p = unsafe { buf.as_ptr().add(i * std::mem::size_of::<RmUniqueProcess>()) as *const RmUniqueProcess };
+                    let p = unsafe {
+                        buf.as_ptr().add(i * std::mem::size_of::<RmUniqueProcess>())
+                            as *const RmUniqueProcess
+                    };
                     let r = unsafe { &*p };
                     infos.push(RmUniqueProcess {
-                        dw_process_id: r.dw_process_id, process_start_time: r.process_start_time, str_app_name: r.str_app_name,
-                        str_service_short_name: r.str_service_short_name, app_type: r.app_type, app_status: r.app_status,
-                        t_session_id: r.t_session_id, b_restartable: r.b_restartable,
+                        dw_process_id: r.dw_process_id,
+                        process_start_time: r.process_start_time,
+                        str_app_name: r.str_app_name,
+                        str_service_short_name: r.str_service_short_name,
+                        app_type: r.app_type,
+                        app_status: r.app_status,
+                        t_session_id: r.t_session_id,
+                        b_restartable: r.b_restartable,
                     });
                 }
             }
@@ -766,15 +1103,31 @@ pub mod imp {
         unsafe { RmEndSession(session) };
         let json = a.flag("json");
         if json {
-            let items: Vec<Value> = infos.iter().map(|r| obj(vec![
-                ("pid", jnum_u(r.dw_process_id as u64)), ("name", vs_owned(from_wide(&r.str_app_name))),
-                ("service", vs_owned(from_wide(&r.str_service_short_name))), ("app_type", jnum_u(r.app_type as u64)),
-            ])).collect();
-            let v = obj(vec![("path", vs_owned(abs)), ("items", Value::Array(items))]);
+            let items: Vec<Value> = infos
+                .iter()
+                .map(|r| {
+                    obj(vec![
+                        ("pid", jnum_u(r.dw_process_id as u64)),
+                        ("name", vs_owned(from_wide(&r.str_app_name))),
+                        ("service", vs_owned(from_wide(&r.str_service_short_name))),
+                        ("app_type", jnum_u(r.app_type as u64)),
+                    ])
+                })
+                .collect();
+            let v = obj(vec![
+                ("path", vs_owned(abs)),
+                ("items", Value::Array(items)),
+            ]);
             let _ = writeln!(cx.out, "{}", py_json(&v));
         } else {
             for r in &infos {
-                let _ = writeln!(cx.out, "{}\t{}\t{}", r.dw_process_id, from_wide(&r.str_app_name), from_wide(&r.str_service_short_name));
+                let _ = writeln!(
+                    cx.out,
+                    "{}\t{}\t{}",
+                    r.dw_process_id,
+                    from_wide(&r.str_app_name),
+                    from_wide(&r.str_service_short_name)
+                );
             }
             if infos.is_empty() {
                 let _ = writeln!(cx.out, "(no open handles found)");
@@ -788,16 +1141,35 @@ pub mod imp {
     pub fn cmd_sysinfo(a: &Args, cx: &mut Ctx) -> CmdResult {
         let json = a.flag("json");
         // CPU: current process affinity / system processor count + model from registry
-        let nproc = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(0);
-        let cpu_name = crate::winreg::imp::get_string("HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString").unwrap_or_default();
+        let nproc = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(0);
+        let cpu_name = crate::winreg::imp::get_string(
+            "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+            "ProcessorNameString",
+        )
+        .unwrap_or_default();
         let mut up: u64 = 0;
-        let mut kt: u64 = 0; let mut ut: u64 = 0;
+        let mut kt: u64 = 0;
+        let mut ut: u64 = 0;
         unsafe { GetSystemTimes(&mut up, &mut kt, &mut ut) };
-        let mut ms = MemoryStatusEx { dw_length: std::mem::size_of::<MemoryStatusEx>() as u32, dw_memory_load: 0, ull_total_phys: 0, ull_avail_phys: 0, ull_total_page_file: 0, ull_avail_page_file: 0, ull_total_virtual: 0, ull_avail_virtual: 0, ull_avail_extended_virtual: 0 };
+        let mut ms = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
         unsafe { GlobalMemoryStatusEx(&mut ms) };
         let mut cname = vec![0u16; 256];
         let mut csz = cname.len() as u32;
-        unsafe { GetComputerNameExW(1 /*DNS hostname*/, cname.as_mut_ptr(), &mut csz) };
+        unsafe {
+            GetComputerNameExW(1 /*DNS hostname*/, cname.as_mut_ptr(), &mut csz)
+        };
         let host = String::from_utf16_lossy(&cname[..csz as usize]);
         let arch = std::env::consts::ARCH;
         // screen
@@ -810,7 +1182,18 @@ pub mod imp {
             let (mut avail, mut total, mut free): (u64, u64, u64) = (0, 0, 0);
             let ok = unsafe { GetDiskFreeSpaceExW(wr.as_ptr(), &mut avail, &mut total, &mut free) };
             if ok != 0 && total > 0 {
-                disks.push(obj(vec![("drive", vs_owned(root)), ("total_gb", vs_owned(format!("{:.1}", total as f64 / 1e9))), ("free_gb", vs_owned(format!("{:.1}", avail as f64 / 1e9))), ("used_pct", vs_owned(format!("{:.0}", 100.0 * (1.0 - avail as f64 / total as f64))))]));
+                disks.push(obj(vec![
+                    ("drive", vs_owned(root)),
+                    ("total_gb", vs_owned(format!("{:.1}", total as f64 / 1e9))),
+                    ("free_gb", vs_owned(format!("{:.1}", avail as f64 / 1e9))),
+                    (
+                        "used_pct",
+                        vs_owned(format!(
+                            "{:.0}",
+                            100.0 * (1.0 - avail as f64 / total as f64)
+                        )),
+                    ),
+                ]));
             }
         }
         // uptime: GetTickCount64
@@ -821,14 +1204,29 @@ pub mod imp {
         let is_admin = unsafe { is_elevated() };
         if json {
             let v = obj(vec![
-                ("host", vs_owned(host)), ("arch", vs_owned(arch.into())), ("cpus", jnum_u(nproc as u64)), ("cpu", vs_owned(cpu_name.trim().to_string())),
-                ("mem_total_gb", vs_owned(format!("{:.1}", ms.ull_total_phys as f64 / 1073741824.0))),
-                ("mem_avail_gb", vs_owned(format!("{:.1}", ms.ull_avail_phys as f64 / 1073741824.0))),
+                ("host", vs_owned(host)),
+                ("arch", vs_owned(arch.into())),
+                ("cpus", jnum_u(nproc as u64)),
+                ("cpu", vs_owned(cpu_name.trim().to_string())),
+                (
+                    "mem_total_gb",
+                    vs_owned(format!("{:.1}", ms.ull_total_phys as f64 / 1073741824.0)),
+                ),
+                (
+                    "mem_avail_gb",
+                    vs_owned(format!("{:.1}", ms.ull_avail_phys as f64 / 1073741824.0)),
+                ),
                 ("mem_load_pct", jnum_u(ms.dw_memory_load as u64)),
                 ("screen", vs_owned(format!("{}x{}", sx, sy))),
-                ("uptime_h", vs_owned(format!("{:.1}", up_ms as f64 / 3_600_000.0))),
-                ("pid", jnum_u(pid as u64)), ("elevated", Value::Bool(is_admin)),
-                ("tick_kernel", jnum_u(kt)), ("tick_user", jnum_u(ut)), ("tick_idle", jnum_u(up)),
+                (
+                    "uptime_h",
+                    vs_owned(format!("{:.1}", up_ms as f64 / 3_600_000.0)),
+                ),
+                ("pid", jnum_u(pid as u64)),
+                ("elevated", Value::Bool(is_admin)),
+                ("tick_kernel", jnum_u(kt)),
+                ("tick_user", jnum_u(ut)),
+                ("tick_idle", jnum_u(up)),
                 ("disks", Value::Array(disks)),
             ]);
             let _ = writeln!(cx.out, "{}", py_json(&v));
@@ -836,7 +1234,14 @@ pub mod imp {
             let _ = writeln!(cx.out, "host\t{}\narch\t{}\ncpus\t{}\ncpu\t{}\nmem_total_gb\t{}\nmem_avail_gb\t{}\nmem_load_pct\t{}\nscreen\t{}\nuptime_h\t{}\npid\t{}\nelevated\t{}",
                 host, arch, nproc, cpu_name.trim(), format!("{:.1}", ms.ull_total_phys as f64 / 1073741824.0), format!("{:.1}", ms.ull_avail_phys as f64 / 1073741824.0), ms.dw_memory_load, format!("{}x{}", sx, sy), format!("{:.1}", up_ms as f64 / 3_600_000.0), pid, is_admin);
             for d in &disks {
-                let _ = writeln!(cx.out, "disk\t{}\t{} GB total\t{} GB free\t{}% used", d.get("drive").and_then(|v| v.as_str()).unwrap_or(""), d.get("total_gb").and_then(|v| v.as_str()).unwrap_or(""), d.get("free_gb").and_then(|v| v.as_str()).unwrap_or(""), d.get("used_pct").and_then(|v| v.as_str()).unwrap_or(""));
+                let _ = writeln!(
+                    cx.out,
+                    "disk\t{}\t{} GB total\t{} GB free\t{}% used",
+                    d.get("drive").and_then(|v| v.as_str()).unwrap_or(""),
+                    d.get("total_gb").and_then(|v| v.as_str()).unwrap_or(""),
+                    d.get("free_gb").and_then(|v| v.as_str()).unwrap_or(""),
+                    d.get("used_pct").and_then(|v| v.as_str()).unwrap_or("")
+                );
             }
         }
         Ok(0)
@@ -844,7 +1249,19 @@ pub mod imp {
 
     #[link(name = "advapi32")]
     extern "system" {
-        fn AllocateAndInitializeSid(auth: *const c_void, n: u8, s0: u32, s1: u32, s2: u32, s3: u32, s4: u32, s5: u32, s6: u32, s7: u32, psid: *mut *mut c_void) -> i32;
+        fn AllocateAndInitializeSid(
+            auth: *const c_void,
+            n: u8,
+            s0: u32,
+            s1: u32,
+            s2: u32,
+            s3: u32,
+            s4: u32,
+            s5: u32,
+            s6: u32,
+            s7: u32,
+            psid: *mut *mut c_void,
+        ) -> i32;
         fn FreeSid(sid: *mut c_void) -> *mut c_void;
         fn CheckTokenMembership(tok: HANDLE, sid: *mut c_void, out: *mut i32) -> i32;
     }
@@ -854,7 +1271,19 @@ pub mod imp {
         // SECURITY_NT_AUTHORITY is {0, 0, 0, 0, 0, 5}; the API dereferences this pointer.
         let authority: [u8; 6] = [0, 0, 0, 0, 0, 5];
         // SECURITY_BUILTIN_DOMAIN_RID=0x20, DOMAIN_ALIAS_RID_ADMINS=0x220
-        let ok = AllocateAndInitializeSid(authority.as_ptr() as *const c_void, 2, 0x20, 0x220, 0, 0, 0, 0, 0, 0, &mut sid);
+        let ok = AllocateAndInitializeSid(
+            authority.as_ptr() as *const c_void,
+            2,
+            0x20,
+            0x220,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut sid,
+        );
         if ok != 0 {
             CheckTokenMembership(std::ptr::null_mut(), sid, &mut out);
             FreeSid(sid);
@@ -869,12 +1298,24 @@ pub mod imp {
         fn Process32FirstW(snap: HANDLE, entry: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(snap: HANDLE, entry: *mut ProcessEntry32W) -> i32;
         fn TerminateProcess(h: HANDLE, code: u32) -> i32;
-        fn GetProcessTimes(h: HANDLE, ct: *mut [u32; 2], et: *mut [u32; 2], kt: *mut [u32; 2], ut: *mut [u32; 2]) -> i32;
+        fn GetProcessTimes(
+            h: HANDLE,
+            ct: *mut [u32; 2],
+            et: *mut [u32; 2],
+            kt: *mut [u32; 2],
+            ut: *mut [u32; 2],
+        ) -> i32;
         fn GetApplicationUserModelId(h: HANDLE, len: *mut u32, buf: *mut u16) -> i32;
     }
     #[link(name = "ntdll")]
     extern "system" {
-        fn NtQueryInformationProcess(h: HANDLE, class: u32, buf: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
+        fn NtQueryInformationProcess(
+            h: HANDLE,
+            class: u32,
+            buf: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
     }
 
     #[repr(C)]
@@ -891,8 +1332,8 @@ pub mod imp {
         sz_exe_file: [u16; 260],
     }
 
-    fn list_procs() -> Vec<(u32, u32, String)> {
-        let mut out: Vec<(u32, u32, String)> = Vec::new();
+    fn list_procs() -> Vec<(u32, u32, String, u64)> {
+        let mut out: Vec<(u32, u32, String, u64)> = Vec::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(0x2 /*TH32CS_SNAPPROCESS*/, 0);
             if snap.is_null() || snap == INVALID_HANDLE {
@@ -902,7 +1343,12 @@ pub mod imp {
             e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
             if Process32FirstW(snap, &mut e) != 0 {
                 loop {
-                    out.push((e.th32_process_id, e.th32_parent_process_id, from_wide(&e.sz_exe_file)));
+                    out.push((
+                        e.th32_process_id,
+                        e.th32_parent_process_id,
+                        from_wide(&e.sz_exe_file),
+                        proc_ctime(e.th32_process_id),
+                    ));
                     if Process32NextW(snap, &mut e) == 0 {
                         break;
                     }
@@ -930,22 +1376,28 @@ pub mod imp {
         }
     }
 
+    fn proc_ctime_handle(h: HANDLE) -> u64 {
+        unsafe {
+            let mut ct = [0u32; 2];
+            let mut et = [0u32; 2];
+            let mut kt = [0u32; 2];
+            let mut ut = [0u32; 2];
+            if GetProcessTimes(h, &mut ct, &mut et, &mut kt, &mut ut) == 0 {
+                return 0;
+            }
+            (ct[0] as u64) | ((ct[1] as u64) << 32)
+        }
+    }
+
     fn proc_ctime(pid: u32) -> u64 {
         unsafe {
             let h = OpenProcess(0x1000, 0, pid);
             if h.is_null() {
                 return 0;
             }
-            let mut ct = [0u32; 2];
-            let mut et = [0u32; 2];
-            let mut kt = [0u32; 2];
-            let mut ut = [0u32; 2];
-            let ok = GetProcessTimes(h, &mut ct, &mut et, &mut kt, &mut ut);
+            let c = proc_ctime_handle(h);
             CloseHandle(h);
-            if ok == 0 {
-                return 0;
-            }
-            (ct[0] as u64) | ((ct[1] as u64) << 32)
+            c
         }
     }
 
@@ -964,7 +1416,8 @@ pub mod imp {
             }
             let mut buf = vec![0u8; needed as usize];
             let mut got: u32 = 0;
-            let st = NtQueryInformationProcess(h, 60, buf.as_mut_ptr() as *mut c_void, needed, &mut got);
+            let st =
+                NtQueryInformationProcess(h, 60, buf.as_mut_ptr() as *mut c_void, needed, &mut got);
             CloseHandle(h);
             if st != 0 || buf.len() < 16 {
                 return None;
@@ -973,7 +1426,9 @@ pub mod imp {
             if ulen == 0 {
                 return None;
             }
-            let ptr = usize::from_le_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+            let ptr = usize::from_le_bytes([
+                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+            ]);
             let base = buf.as_ptr() as usize;
             let off = if ptr >= base && ptr + ulen <= base + buf.len() {
                 ptr - base
@@ -982,9 +1437,16 @@ pub mod imp {
             } else {
                 return None;
             };
-            let ws: Vec<u16> = buf[off..off + ulen].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let ws: Vec<u16> = buf[off..off + ulen]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
             let s = String::from_utf16_lossy(&ws);
-            if s.is_empty() { None } else { Some(s) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
         }
     }
 
@@ -1040,11 +1502,23 @@ pub mod imp {
         spawn_relaunch_helper(exe, cmdline, wait_s, aumid)
     }
 
-    fn spawn_relaunch_helper(exe: &str, cmdline: &str, wait_s: f64, aumid: &str) -> Result<(), String> {
+    fn spawn_relaunch_helper(
+        exe: &str,
+        cmdline: &str,
+        wait_s: f64,
+        aumid: &str,
+    ) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         let ms = (wait_s * 1000.0).round().max(0.0) as u64;
-        let cwd = std::path::Path::new(exe).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let full = if cmdline.is_empty() { format!("\"{}\"", exe) } else { cmdline.to_string() };
+        let cwd = std::path::Path::new(exe)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let full = if cmdline.is_empty() {
+            format!("\"{}\"", exe)
+        } else {
+            cmdline.to_string()
+        };
         let cur = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
         std::process::Command::new(&cur)
             .arg("__relaunch")
@@ -1091,7 +1565,18 @@ pub mod imp {
     }
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: *mut c_void, ta: *mut c_void, inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16, si: *mut StartupInfoW, pi: *mut ProcessInformation) -> i32;
+        fn CreateProcessW(
+            app: *const u16,
+            cmd: *mut u16,
+            pa: *mut c_void,
+            ta: *mut c_void,
+            inherit: i32,
+            flags: u32,
+            env: *mut c_void,
+            cwd: *const u16,
+            si: *mut StartupInfoW,
+            pi: *mut ProcessInformation,
+        ) -> i32;
     }
 
     // hidden subcommand: __relaunch <sleep_ms> <cwd> <full command line> [aumid]
@@ -1107,7 +1592,9 @@ pub mod imp {
         unsafe {
             // packaged (MSIX/Store) app: activate via the shell so it gets package identity + window
             if !aumid.is_empty() {
-                let line = format!("explorer.exe shell:AppsFolder\\{}", aumid);
+                // absolute path: CreateProcess must not resolve explorer.exe from the CWD
+                let explorer = crate::util::win_dir_path("explorer.exe");
+                let line = format!("\"{}\" shell:AppsFolder\\{}", explorer, aumid);
                 let mut cmd2: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
                 let mut si2: StartupInfoW = std::mem::zeroed();
                 si2.cb = std::mem::size_of::<StartupInfoW>() as u32;
@@ -1132,7 +1619,11 @@ pub mod imp {
             }
             // direct start (non-packaged exe), or activation failed
             let mut cmd: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
-            let cw: Vec<u16> = if cwd.is_empty() { Vec::new() } else { cwd.encode_utf16().chain(std::iter::once(0)).collect() };
+            let cw: Vec<u16> = if cwd.is_empty() {
+                Vec::new()
+            } else {
+                cwd.encode_utf16().chain(std::iter::once(0)).collect()
+            };
             let mut si: StartupInfoW = std::mem::zeroed();
             si.cb = std::mem::size_of::<StartupInfoW>() as u32;
             let mut pi: ProcessInformation = std::mem::zeroed();
@@ -1142,9 +1633,13 @@ pub mod imp {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 0,
-                0x00000200 /*CREATE_NEW_PROCESS_GROUP*/,
+                0x00000200, /*CREATE_NEW_PROCESS_GROUP*/
                 std::ptr::null_mut(),
-                if cw.is_empty() { std::ptr::null() } else { cw.as_ptr() },
+                if cw.is_empty() {
+                    std::ptr::null()
+                } else {
+                    cw.as_ptr()
+                },
                 &mut si,
                 &mut pi,
             );
@@ -1157,13 +1652,15 @@ pub mod imp {
         0
     }
 
-
     pub fn cmd_restart(a: &Args, cx: &mut Ctx) -> CmdResult {
         let name = a.str("name").trim().to_string();
         let pid_opt = a.opt_i("pid").filter(|p| *p > 0).map(|p| p as u32);
         let wait = a.float_or("wait", 2.0);
         if !wait.is_finite() || wait < 0.0 || wait > 3600.0 {
-            return Err(format!("ff restart: --wait must be a finite number of seconds in 0..3600 (got {})", wait));
+            return Err(format!(
+                "ff restart: --wait must be a finite number of seconds in 0..3600 (got {})",
+                wait
+            ));
         }
         let relaunch = !a.flag("no_relaunch");
         let dry = a.flag("dry_run");
@@ -1173,16 +1670,27 @@ pub mod imp {
         }
         let procs = list_procs();
         let me = unsafe { GetCurrentProcessId() };
-        let mut targets: Vec<(u32, u32, String)> = Vec::new();
+        let mut targets: Vec<(u32, u32, String, u64)> = Vec::new();
         if let Some(p) = pid_opt {
             match procs.iter().find(|x| x.0 == p) {
                 Some(t) => targets.push(t.clone()),
                 None => return Err(format!("ff restart: no such process: pid {}", p)),
             }
         } else {
-            let base = name.rsplit('\\').next().unwrap_or(&name).to_ascii_lowercase();
-            let want_exe = if base.ends_with(".exe") { base.clone() } else { format!("{}.exe", base) };
-            let want_bare = want_exe.strip_suffix(".exe").unwrap_or(&want_exe).to_string();
+            let base = name
+                .rsplit('\\')
+                .next()
+                .unwrap_or(&name)
+                .to_ascii_lowercase();
+            let want_exe = if base.ends_with(".exe") {
+                base.clone()
+            } else {
+                format!("{}.exe", base)
+            };
+            let want_bare = want_exe
+                .strip_suffix(".exe")
+                .unwrap_or(&want_exe)
+                .to_string();
             for t in &procs {
                 let l = t.2.to_ascii_lowercase();
                 if l == want_exe || l == want_bare {
@@ -1194,31 +1702,93 @@ pub mod imp {
             }
         }
         let crit = [
-            "system", "registry", "memory compression", "idle", "csrss.exe", "wininit.exe",
-            "services.exe", "lsass.exe", "smss.exe", "winlogon.exe", "svchost.exe", "ffr.exe",
+            "system",
+            "registry",
+            "memory compression",
+            "idle",
+            "csrss.exe",
+            "wininit.exe",
+            "services.exe",
+            "lsass.exe",
+            "smss.exe",
+            "winlogon.exe",
+            "svchost.exe",
+            "ffr.exe",
         ];
         for t in &targets {
             let l = t.2.to_ascii_lowercase();
             if crit.contains(&l.as_str()) {
-                return Err(format!("ff restart: refusing to kill critical/self process '{}'", t.2));
+                return Err(format!(
+                    "ff restart: refusing to kill critical/self process '{}'",
+                    t.2
+                ));
             }
             if t.0 == me {
                 return Err("ff restart: target includes this process itself; refusing".to_string());
             }
         }
+        // Hold a handle for every target from here on: Windows keeps the process
+        // object (and its PID) alive while a handle is open, so TerminateProcess can
+        // never land on a newer process that reused the PID. The creation time taken
+        // in the snapshot guards the snapshot -> OpenProcess window.
+        struct Held(HANDLE);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+        let held: Vec<(u32, String, Held, bool)> = targets
+            .iter()
+            .map(|t| {
+                let h = unsafe {
+                    OpenProcess(
+                        0x0001 /*TERMINATE*/ | 0x1000, /*QUERY_LIMITED_INFORMATION*/
+                        0,
+                        t.0,
+                    )
+                };
+                let same = !h.is_null() && (t.3 == 0 || proc_ctime_handle(h) == t.3);
+                if !h.is_null() && !same {
+                    unsafe { CloseHandle(h) };
+                }
+                (
+                    t.0,
+                    t.2.clone(),
+                    Held(if same { h } else { std::ptr::null_mut() }),
+                    same,
+                )
+            })
+            .collect();
         // main instance = target whose parent is not itself a target; earliest created wins
         let tset: std::collections::HashSet<u32> = targets.iter().map(|t| t.0).collect();
-        let mut roots: Vec<&(u32, u32, String)> = targets.iter().filter(|t| !tset.contains(&t.1)).collect();
+        let mut roots: Vec<&(u32, u32, String, u64)> =
+            targets.iter().filter(|t| !tset.contains(&t.1)).collect();
         if roots.is_empty() {
             roots = targets.iter().collect();
         }
-        roots.sort_by_key(|t| proc_ctime(t.0));
+        roots.sort_by_key(|t| t.3);
         let root_pid = roots[0].0;
         let root_exe = proc_full_path(root_pid);
         let cmdline = proc_cmdline(root_pid).unwrap_or_default();
-        let (cl_exe, args) = if cmdline.is_empty() { (String::new(), String::new()) } else { cmdline_rest(&cmdline) };
-        let relaunch_exe = if root_exe.is_empty() { cl_exe } else { root_exe };
-        let aumid = if relaunch && !relaunch_exe.is_empty() { proc_aumid(root_pid) } else { String::new() };
+        let (cl_exe, args) = if cmdline.is_empty() {
+            (String::new(), String::new())
+        } else {
+            cmdline_rest(&cmdline)
+        };
+        let relaunch_exe = if root_exe.is_empty() {
+            cl_exe
+        } else {
+            root_exe
+        };
+        let aumid = if relaunch && !relaunch_exe.is_empty() {
+            proc_aumid(root_pid)
+        } else {
+            String::new()
+        };
 
         let mut relaunch_err: Option<String> = None;
         if relaunch {
@@ -1232,18 +1802,9 @@ pub mod imp {
         }
         let mut kill_results: Vec<(u32, String, bool)> = Vec::new();
         if !dry {
-            for t in &targets {
-                let ok = unsafe {
-                    let h = OpenProcess(0x0001 /*PROCESS_TERMINATE*/, 0, t.0);
-                    if h.is_null() {
-                        false
-                    } else {
-                        let r = TerminateProcess(h, 1);
-                        CloseHandle(h);
-                        r != 0
-                    }
-                };
-                kill_results.push((t.0, t.2.clone(), ok));
+            for (pid, name, h, same) in &held {
+                let ok = *same && !h.0.is_null() && unsafe { TerminateProcess(h.0, 1) != 0 };
+                kill_results.push((*pid, name.clone(), ok));
             }
         }
         let mut bad = false;
@@ -1279,7 +1840,13 @@ pub mod imp {
                     ("exe", vs_owned(relaunch_exe.clone())),
                     ("args", vs_owned(args.clone())),
                     ("aumid", vs_owned(aumid.clone())),
-                    ("error", match &relaunch_err { Some(e) => vs_owned(e.clone()), None => Value::Null }),
+                    (
+                        "error",
+                        match &relaunch_err {
+                            Some(e) => vs_owned(e.clone()),
+                            None => Value::Null,
+                        },
+                    ),
                 ])
             } else {
                 Value::Null
@@ -1300,18 +1867,36 @@ pub mod imp {
                     if !*ok {
                         bad = true;
                     }
-                    let _ = writeln!(cx.out, "{}\t{}\t{}", if *ok { "killed" } else { "kill-failed" }, p, n);
+                    let _ = writeln!(
+                        cx.out,
+                        "{}\t{}\t{}",
+                        if *ok { "killed" } else { "kill-failed" },
+                        p,
+                        n
+                    );
                 }
             }
-            let aumid_note = if aumid.is_empty() { String::new() } else { format!(" [aumid {}]", aumid) };
+            let aumid_note = if aumid.is_empty() {
+                String::new()
+            } else {
+                format!(" [aumid {}]", aumid)
+            };
             if relaunch {
                 if dry {
-                    let _ = writeln!(cx.out, "would-relaunch\tafter {}s\t{} {}{}", wait, relaunch_exe, args, aumid_note);
+                    let _ = writeln!(
+                        cx.out,
+                        "would-relaunch\tafter {}s\t{} {}{}",
+                        wait, relaunch_exe, args, aumid_note
+                    );
                 } else if let Some(e) = &relaunch_err {
                     bad = true;
                     let _ = writeln!(cx.err, "relaunch failed: {}", e);
                 } else {
-                    let _ = writeln!(cx.out, "relaunch\tafter {}s\t{} {}{}", wait, relaunch_exe, args, aumid_note);
+                    let _ = writeln!(
+                        cx.out,
+                        "relaunch\tafter {}s\t{} {}{}",
+                        wait, relaunch_exe, args, aumid_note
+                    );
                 }
             }
         }

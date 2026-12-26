@@ -106,10 +106,12 @@ pub fn cmd_write(a: &Args, cx: &mut Ctx) -> CmdResult {
         let old = a.str("old");
         let new = a.str("new");
         let all = a.flag("all");
-        let data = fs::read(&path).map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &path_s)))?;
+        let data = fs::read(&path)
+            .map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &path_s)))?;
         let (out, count) = replace_bytes(&data, old.as_bytes(), new.as_bytes(), all);
         if !dry && count > 0 {
-            fs::write(&path, &out).map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &path_s)))?;
+            fs::write(&path, &out)
+                .map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &path_s)))?;
         }
         let v = obj(vec![
             ("ok", Value::Bool(true)),
@@ -119,7 +121,19 @@ pub fn cmd_write(a: &Args, cx: &mut Ctx) -> CmdResult {
             ("bytes", jnum_u(out.len() as u64)),
             ("dry_run", Value::Bool(dry)),
         ]);
-        emit(cx, a, &v, &format!("patch {} ({} replacement{}, {} bytes){}", path_s, count, if count == 1 { "" } else { "s" }, out.len(), if dry { " [dry-run]" } else { "" }));
+        emit(
+            cx,
+            a,
+            &v,
+            &format!(
+                "patch {} ({} replacement{}, {} bytes){}",
+                path_s,
+                count,
+                if count == 1 { "" } else { "s" },
+                out.len(),
+                if dry { " [dry-run]" } else { "" }
+            ),
+        );
         return Ok(0);
     }
 
@@ -128,24 +142,34 @@ pub fn cmd_write(a: &Args, cx: &mut Ctx) -> CmdResult {
         t.into_bytes()
     } else if a.flag("stdin") {
         let mut b = Vec::new();
-        std::io::stdin().read_to_end(&mut b).map_err(|e| format!("ff write: {}", e))?;
+        std::io::stdin()
+            .read_to_end(&mut b)
+            .map_err(|e| format!("ff write: {}", e))?;
         b
     } else if let Some(f) = a.opt_str("stdin_file") {
         fs::read(&f).map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &f)))?
     } else {
-        return Err("ff write: give --text TEXT, --stdin, --stdin-file FILE or --old OLD".to_string());
+        return Err(
+            "ff write: give --text TEXT, --stdin, --stdin-file FILE or --old OLD".to_string(),
+        );
     };
     let append = a.flag("append");
     if !dry {
         if mkdirs {
             if let Some(par) = path.parent() {
                 if !par.as_os_str().is_empty() {
-                    fs::create_dir_all(par).map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &pstr(par))))?;
+                    fs::create_dir_all(par).map_err(|e| {
+                        format!("ff write: {}", crate::util::py_oserr(&e, &pstr(par)))
+                    })?;
                 }
             }
         }
         let r = if append {
-            fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(&content))
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(&content))
         } else {
             fs::write(&path, &content)
         };
@@ -153,22 +177,44 @@ pub fn cmd_write(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
     let v = obj(vec![
         ("ok", Value::Bool(true)),
-        ("action", vs_owned(if append { "append".into() } else { "write".into() })),
+        (
+            "action",
+            vs_owned(if append {
+                "append".into()
+            } else {
+                "write".into()
+            }),
+        ),
         ("path", vs_owned(abspath_str(&path_s))),
         ("bytes", jnum_u(content.len() as u64)),
         ("dry_run", Value::Bool(dry)),
     ]);
-    emit(cx, a, &v, &format!("{} {} ({} bytes){}", if append { "append" } else { "write" }, path_s, content.len(), if dry { " [dry-run]" } else { "" }));
+    emit(
+        cx,
+        a,
+        &v,
+        &format!(
+            "{} {} ({} bytes){}",
+            if append { "append" } else { "write" },
+            path_s,
+            content.len(),
+            if dry { " [dry-run]" } else { "" }
+        ),
+    );
     Ok(0)
 }
 
 // ------------------------------- copy ------------------------------------- //
 fn copy_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
-    let md = fs::symlink_metadata(src).map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(src))))?;
+    let md = fs::symlink_metadata(src)
+        .map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(src))))?;
     if md.is_dir() {
-        fs::create_dir_all(dst).map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(dst))))?;
+        fs::create_dir_all(dst)
+            .map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(dst))))?;
         let mut total = 0u64;
-        for ent in fs::read_dir(src).map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(src))))? {
+        for ent in fs::read_dir(src)
+            .map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(src))))?
+        {
             let e = ent.map_err(|e| format!("ff cp: {}", e))?;
             let to = dst.join(e.file_name());
             total += copy_recursive(&e.path(), &to)?;
@@ -177,10 +223,12 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
     } else {
         if let Some(par) = dst.parent() {
             if !par.as_os_str().is_empty() && !par.exists() {
-                fs::create_dir_all(par).map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(par))))?;
+                fs::create_dir_all(par)
+                    .map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(par))))?;
             }
         }
-        let n = fs::copy(src, dst).map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(src))))?;
+        let n = fs::copy(src, dst)
+            .map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, &pstr(src))))?;
         Ok(n)
     }
 }
@@ -204,10 +252,13 @@ pub fn cmd_cp(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut total = 0u64;
     for s in &srcs {
         let sp = Path::new(s);
-        let md = fs::symlink_metadata(sp).map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, s)))?;
+        let md = fs::symlink_metadata(sp)
+            .map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, s)))?;
         let target: PathBuf;
         if dst_is_dir {
-            let name = sp.file_name().ok_or_else(|| format!("ff cp: bad source '{}'", s))?;
+            let name = sp
+                .file_name()
+                .ok_or_else(|| format!("ff cp: bad source '{}'", s))?;
             target = Path::new(&dst_s).join(name);
         } else {
             if srcs.len() > 1 {
@@ -216,7 +267,10 @@ pub fn cmd_cp(a: &Args, cx: &mut Ctx) -> CmdResult {
             target = PathBuf::from(&dst_s);
         }
         if md.is_dir() && !rec {
-            return Err(format!("ff cp: '{}' is a directory (use -r / --recursive)", s));
+            return Err(format!(
+                "ff cp: '{}' is a directory (use -r / --recursive)",
+                s
+            ));
         }
         let t_s = pstr(&target);
         if md.is_dir() {
@@ -225,20 +279,35 @@ pub fn cmd_cp(a: &Args, cx: &mut Ctx) -> CmdResult {
                 let a_c = norm_path(&sc);
                 let b_c = norm_path(&tc);
                 if b_c == a_c || b_c.starts_with(&format!("{}{}", a_c, std::path::MAIN_SEPARATOR)) {
-                    return Err(format!("ff cp: cannot copy a directory into itself: '{}' -> '{}'", s, t_s));
+                    return Err(format!(
+                        "ff cp: cannot copy a directory into itself: '{}' -> '{}'",
+                        s, t_s
+                    ));
                 }
             }
         }
         if !dry {
             let n = copy_recursive(sp, &target)?;
             total += n;
-            items.push(obj(vec![("src", vs_owned(s.clone())), ("dst", vs_owned(t_s.clone())), ("bytes", jnum_u(n))]));
+            items.push(obj(vec![
+                ("src", vs_owned(s.clone())),
+                ("dst", vs_owned(t_s.clone())),
+                ("bytes", jnum_u(n)),
+            ]));
         } else {
-            items.push(obj(vec![("src", vs_owned(s.clone())), ("dst", vs_owned(t_s.clone())), ("dry_run", Value::Bool(true))]));
+            items.push(obj(vec![
+                ("src", vs_owned(s.clone())),
+                ("dst", vs_owned(t_s.clone())),
+                ("dry_run", Value::Bool(true)),
+            ]));
         }
         lines.push(format!("cp {} -> {}", s, t_s));
     }
-    let v = obj(vec![("ok", Value::Bool(true)), ("bytes", jnum_u(total)), ("items", Value::Array(items))]);
+    let v = obj(vec![
+        ("ok", Value::Bool(true)),
+        ("bytes", jnum_u(total)),
+        ("items", Value::Array(items)),
+    ]);
     emit(cx, a, &v, &lines.join("\n"));
     Ok(0)
 }
@@ -254,9 +323,12 @@ pub fn cmd_mv(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut lines: Vec<String> = Vec::new();
     for s in &srcs {
         let sp = Path::new(s);
-        let _md = fs::symlink_metadata(sp).map_err(|e| format!("ff mv: {}", crate::util::py_oserr(&e, s)))?;
+        let _md = fs::symlink_metadata(sp)
+            .map_err(|e| format!("ff mv: {}", crate::util::py_oserr(&e, s)))?;
         let target: PathBuf = if dst_is_dir {
-            let name = sp.file_name().ok_or_else(|| format!("ff mv: bad source '{}'", s))?;
+            let name = sp
+                .file_name()
+                .ok_or_else(|| format!("ff mv: bad source '{}'", s))?;
             Path::new(&dst_s).join(name)
         } else {
             if srcs.len() > 1 {
@@ -267,7 +339,10 @@ pub fn cmd_mv(a: &Args, cx: &mut Ctx) -> CmdResult {
         let t_s = pstr(&target);
         if !dry {
             if !force && fs::symlink_metadata(&target).is_ok() {
-                return Err(format!("ff mv: destination exists: '{}' (use --force to overwrite)", t_s));
+                return Err(format!(
+                    "ff mv: destination exists: '{}' (use --force to overwrite)",
+                    t_s
+                ));
             }
             match fs::rename(sp, &target) {
                 Ok(()) => {}
@@ -275,15 +350,26 @@ pub fn cmd_mv(a: &Args, cx: &mut Ctx) -> CmdResult {
                     // cross-volume only: copy then delete source
                     copy_recursive(sp, &target).map_err(|e| format!("ff mv: {}", e))?;
                     let md = fs::symlink_metadata(sp).map_err(|e| format!("ff mv: {}", e))?;
-                    if md.is_dir() { fs::remove_dir_all(sp) } else { fs::remove_file(sp) }.map_err(|e| format!("ff mv: {}", e))?;
+                    if md.is_dir() {
+                        fs::remove_dir_all(sp)
+                    } else {
+                        fs::remove_file(sp)
+                    }
+                    .map_err(|e| format!("ff mv: {}", e))?;
                 }
                 Err(e) => return Err(format!("ff mv: {}", crate::util::py_oserr(&e, s))),
             }
         }
-        items.push(obj(vec![("src", vs_owned(s.clone())), ("dst", vs_owned(t_s.clone()))]));
+        items.push(obj(vec![
+            ("src", vs_owned(s.clone())),
+            ("dst", vs_owned(t_s.clone())),
+        ]));
         lines.push(format!("mv {} -> {}", s, t_s));
     }
-    let v = obj(vec![("ok", Value::Bool(true)), ("items", Value::Array(items))]);
+    let v = obj(vec![
+        ("ok", Value::Bool(true)),
+        ("items", Value::Array(items)),
+    ]);
     emit(cx, a, &v, &lines.join("\n"));
     Ok(0)
 }
@@ -332,7 +418,10 @@ fn trash_delete(paths: &[String]) -> Result<(), String> {
     };
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 {
-        return Err(format!("ff rm: recycle bin operation failed (SHFileOperation rc={})", rc));
+        return Err(format!(
+            "ff rm: recycle bin operation failed (SHFileOperation rc={})",
+            rc
+        ));
     }
     if op.f_any_operations_aborted != 0 {
         return Err("ff rm: recycle bin operation aborted".to_string());
@@ -350,28 +439,44 @@ pub fn cmd_rm(a: &Args, cx: &mut Ctx) -> CmdResult {
     let trash = a.flag("trash");
     let mut lines: Vec<String> = Vec::new();
     if trash && !dry {
+        // keep the same rule as permanent delete: non-recursive refuses directories
+        for p in &paths {
+            let md = fs::symlink_metadata(p)
+                .map_err(|e| format!("ff rm: {}", crate::util::py_oserr(&e, p)))?;
+            if md.is_dir() && !rec {
+                return Err(format!("ff rm: '{}' is a directory (use -r)", p));
+            }
+        }
         trash_delete(&paths)?;
-        for p in &paths { lines.push(format!("rm (trash) {}", p)); }
+        for p in &paths {
+            lines.push(format!("rm (trash) {}", p));
+        }
     } else {
         for p in &paths {
             let pp = Path::new(p);
-            let md = fs::symlink_metadata(pp).map_err(|e| format!("ff rm: {}", crate::util::py_oserr(&e, p)))?;
+            let md = fs::symlink_metadata(pp)
+                .map_err(|e| format!("ff rm: {}", crate::util::py_oserr(&e, p)))?;
             if md.is_dir() {
                 if !rec {
                     return Err(format!("ff rm: '{}' is a directory (use -r)", p));
                 }
                 if !dry {
-                    fs::remove_dir_all(pp).map_err(|e| format!("ff rm: {}", crate::util::py_oserr(&e, p)))?;
+                    fs::remove_dir_all(pp)
+                        .map_err(|e| format!("ff rm: {}", crate::util::py_oserr(&e, p)))?;
                 }
             } else if !dry {
-                fs::remove_file(pp).map_err(|e| format!("ff rm: {}", crate::util::py_oserr(&e, p)))?;
+                fs::remove_file(pp)
+                    .map_err(|e| format!("ff rm: {}", crate::util::py_oserr(&e, p)))?;
             }
             lines.push(format!("rm {}{}", p, if dry { " [dry-run]" } else { "" }));
         }
     }
     let v = obj(vec![
         ("ok", Value::Bool(true)),
-        ("removed", Value::Array(paths.iter().map(|p| vs_owned(abspath_str(p))).collect())),
+        (
+            "removed",
+            Value::Array(paths.iter().map(|p| vs_owned(abspath_str(p))).collect()),
+        ),
         ("dry_run", Value::Bool(dry)),
     ]);
     emit(cx, a, &v, &lines.join("\n"));
@@ -389,12 +494,26 @@ pub fn cmd_mkdir(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut lines = Vec::new();
     for p in &paths {
         if !dry {
-            let r = if parents { fs::create_dir_all(p) } else { fs::create_dir(p) };
+            let r = if parents {
+                fs::create_dir_all(p)
+            } else {
+                fs::create_dir(p)
+            };
             r.map_err(|e| format!("ff mkdir: {}", crate::util::py_oserr(&e, p)))?;
         }
-        lines.push(format!("mkdir {}{}", p, if dry { " [dry-run]" } else { "" }));
+        lines.push(format!(
+            "mkdir {}{}",
+            p,
+            if dry { " [dry-run]" } else { "" }
+        ));
     }
-    let v = obj(vec![("ok", Value::Bool(true)), ("created", Value::Array(paths.iter().map(|p| vs_owned(abspath_str(p))).collect()))]);
+    let v = obj(vec![
+        ("ok", Value::Bool(true)),
+        (
+            "created",
+            Value::Array(paths.iter().map(|p| vs_owned(abspath_str(p))).collect()),
+        ),
+    ]);
     emit(cx, a, &v, &lines.join("\n"));
     Ok(0)
 }
@@ -415,7 +534,13 @@ pub fn cmd_touch(a: &Args, cx: &mut Ctx) -> CmdResult {
         }
         lines.push(format!("touch {}", p));
     }
-    let v = obj(vec![("ok", Value::Bool(true)), ("touched", Value::Array(paths.iter().map(|p| vs_owned(abspath_str(p))).collect()))]);
+    let v = obj(vec![
+        ("ok", Value::Bool(true)),
+        (
+            "touched",
+            Value::Array(paths.iter().map(|p| vs_owned(abspath_str(p))).collect()),
+        ),
+    ]);
     emit(cx, a, &v, &lines.join("\n"));
     Ok(0)
 }

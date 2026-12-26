@@ -53,7 +53,11 @@ pub fn cmd_du(a: &Args, cx: &mut Ctx) -> CmdResult {
     let top = a.int_or("top", 30);
     let budget = crate::util::budget_arg(a)?;
     let use_state = budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
-    let sp: Option<String> = if use_state { Some(resolve_state(a, "du", &root)) } else { None };
+    let sp: Option<String> = if use_state {
+        Some(resolve_state(a, "du", &root))
+    } else {
+        None
+    };
     let mut st0 = match &sp {
         Some(p) => load_state(p, "du", &root),
         None => None,
@@ -78,10 +82,17 @@ pub fn cmd_du(a: &Args, cx: &mut Ctx) -> CmdResult {
             }
         }
         errors = st.get("errors").and_then(|v| v.as_i64()).unwrap_or(0);
-        started = st.get("started").and_then(|v| v.as_f64()).unwrap_or(started);
+        started = st
+            .get("started")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(started);
         elapsed0 = st.get("elapsed").and_then(|v| v.as_f64()).unwrap_or(0.0);
         if let Some(arr) = st.get("pending").and_then(|v| v.as_array()) {
-            pending = Some(arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+            pending = Some(
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect(),
+            );
         }
     }
 
@@ -133,7 +144,10 @@ pub fn cmd_du(a: &Args, cx: &mut Ctx) -> CmdResult {
                 ("cmd", vs_owned("du".to_string())),
                 ("root", vs_owned(root.clone())),
                 ("depth", Value::Number((depth as i64).into())),
-                ("pending", Value::Array(q.pending().into_iter().map(Value::String).collect())),
+                (
+                    "pending",
+                    Value::Array(q.pending().into_iter().map(Value::String).collect()),
+                ),
                 ("local", Value::Object(lm)),
                 ("errors", Value::Number(errors.into())),
                 ("started", crate::util::jnum_f(started)),
@@ -154,8 +168,10 @@ pub fn cmd_du(a: &Args, cx: &mut Ctx) -> CmdResult {
         ("size_h", vs_owned(human(rb))),
     ])];
     if depth >= 1 {
-        let mut sub: Vec<(&String, &Pair)> =
-            rolled.iter().filter(|(k, _)| *k != &root && depth_rel(k, &root) <= depth).collect();
+        let mut sub: Vec<(&String, &Pair)> = rolled
+            .iter()
+            .filter(|(k, _)| *k != &root && depth_rel(k, &root) <= depth)
+            .collect();
         sub.sort_by(|x, y| y.1 .0.cmp(&x.1 .0));
         if top > 0 {
             sub.truncate(top as usize);
@@ -176,9 +192,19 @@ pub fn cmd_du(a: &Args, cx: &mut Ctx) -> CmdResult {
     sm.insert("files".into(), Value::Number(rf.into()));
     sm.insert("errors".into(), Value::Number(errors.into()));
     sm.insert("elapsed_s".into(), crate::util::jnum_f(round2(elapsed)));
-    sm.insert("status".into(), vs_owned(if paused { "paused".to_string() } else { "complete".to_string() }));
+    sm.insert(
+        "status".into(),
+        vs_owned(if paused {
+            "paused".to_string()
+        } else {
+            "complete".to_string()
+        }),
+    );
     if paused {
-        sm.insert("pending_dirs".into(), Value::Number((q.pending().len() as i64).into()));
+        sm.insert(
+            "pending_dirs".into(),
+            Value::Number((q.pending().len() as i64).into()),
+        );
         if let Some(p) = &sp {
             sm.insert("state".into(), vs_owned(p.clone()));
         }
@@ -187,35 +213,42 @@ pub fn cmd_du(a: &Args, cx: &mut Ctx) -> CmdResult {
 
     let out = &mut *cx.out;
     let err = &mut *cx.err;
-    emit_rows(out, a, &rows, Some(&summary), &["path", "bytes", "files"], &mut |w, rows, _| {
-        if let Some(r0) = rows.first() {
-            let _ = writeln!(
-                w,
-                "{}\t{}\t{}",
-                r0.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
-                r0.get("files").map(|v| v.to_string()).unwrap_or_default(),
-                r0.get("path").and_then(|v| v.as_str()).unwrap_or("")
-            );
-        }
-        for r in &rows[1..] {
-            let p = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let _ = writeln!(
-                w,
-                "{}\t{}\t{}",
-                r.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
-                r.get("files").map(|v| v.to_string()).unwrap_or_default(),
-                crate::fsops::relpath_str(p, &root)
-            );
-        }
-        if paused {
-            let _ = writeln!(
+    emit_rows(
+        out,
+        a,
+        &rows,
+        Some(&summary),
+        &["path", "bytes", "files"],
+        &mut |w, rows, _| {
+            if let Some(r0) = rows.first() {
+                let _ = writeln!(
+                    w,
+                    "{}\t{}\t{}",
+                    r0.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
+                    r0.get("files").map(|v| v.to_string()).unwrap_or_default(),
+                    r0.get("path").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+            for r in &rows[1..] {
+                let p = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let _ = writeln!(
+                    w,
+                    "{}\t{}\t{}",
+                    r.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
+                    r.get("files").map(|v| v.to_string()).unwrap_or_default(),
+                    crate::fsops::relpath_str(p, &root)
+                );
+            }
+            if paused {
+                let _ = writeln!(
                 err,
                 "[paused after budget: {} dirs pending; rerun same command with --budget {} --state {}]",
                 q.pending().len(),
                 a.opt_f("budget").map(|b| b.to_string()).unwrap_or_default(),
                 sp.clone().unwrap_or_default()
             );
-        }
-    });
+            }
+        },
+    );
     Ok(0)
 }

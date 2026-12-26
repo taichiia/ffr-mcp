@@ -85,7 +85,10 @@ pub fn mtime_ns(md: &fs::Metadata) -> i64 {
     match md.modified() {
         Ok(t) => match t.duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_secs() as i64 * 1_000_000_000 + d.subsec_nanos() as i64,
-            Err(e) => -(e.duration().as_secs() as i64 * 1_000_000_000 + e.duration().subsec_nanos() as i64),
+            Err(e) => {
+                -(e.duration().as_secs() as i64 * 1_000_000_000
+                    + e.duration().subsec_nanos() as i64)
+            }
         },
         Err(_) => 0,
     }
@@ -158,10 +161,16 @@ impl DirQueue {
             }
         };
         let deadline = match budget {
-            Some(b) if b > 0.0 => std::time::Duration::try_from_secs_f64(b).ok().map(|d| Instant::now() + d),
+            Some(b) if b > 0.0 => std::time::Duration::try_from_secs_f64(b)
+                .ok()
+                .map(|d| Instant::now() + d),
             _ => None,
         };
-        DirQueue { q, deadline, done: 0 }
+        DirQueue {
+            q,
+            deadline,
+            done: 0,
+        }
     }
     pub fn next(&mut self) -> Option<String> {
         if let Some(dl) = self.deadline {

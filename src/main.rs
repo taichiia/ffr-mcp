@@ -74,16 +74,40 @@ struct Spec {
 }
 
 fn flag(names: &'static [&'static str]) -> Opt {
-    Opt { names, dest: "", kind: Kind::Flag, default: None, required: false }
+    Opt {
+        names,
+        dest: "",
+        kind: Kind::Flag,
+        default: None,
+        required: false,
+    }
 }
 fn opt(names: &'static [&'static str], dest: &'static str, kind: Kind) -> Opt {
-    Opt { names, dest, kind, default: None, required: false }
+    Opt {
+        names,
+        dest,
+        kind,
+        default: None,
+        required: false,
+    }
 }
 fn opt_d(names: &'static [&'static str], dest: &'static str, kind: Kind, default: Val) -> Opt {
-    Opt { names, dest, kind, default: Some(default), required: false }
+    Opt {
+        names,
+        dest,
+        kind,
+        default: Some(default),
+        required: false,
+    }
 }
 fn opt_req(names: &'static [&'static str], dest: &'static str) -> Opt {
-    Opt { names, dest, kind: Kind::Str, default: None, required: true }
+    Opt {
+        names,
+        dest,
+        kind: Kind::Str,
+        default: None,
+        required: true,
+    }
 }
 fn p(name: &'static str, nargs: PosKind) -> Pos {
     Pos { name, nargs }
@@ -107,7 +131,12 @@ fn spec_for(cmd: &str) -> Option<Spec> {
         "ls" => {
             pos = vec![p("path", PosKind::One)];
             o.push(flag(&["-l", "--long"]));
-            o.push(opt_d(&["--sort"], "sort", Kind::Choice(&["name", "size", "time"]), Val::Str("name".into())));
+            o.push(opt_d(
+                &["--sort"],
+                "sort",
+                Kind::Choice(&["name", "size", "time"]),
+                Val::Str("name".into()),
+            ));
             o.push(flag(&["-r", "--reverse"]));
             o.push(opt_d(&["--limit"], "limit", Kind::Int, Val::Int(0)));
             fmt_opts(&mut o);
@@ -144,7 +173,12 @@ fn spec_for(cmd: &str) -> Option<Spec> {
             pos = vec![p("path", PosKind::One)];
             o.push(opt_d(&["--hours"], "hours", Kind::Float, Val::Float(24.0)));
             o.push(opt(&["--since"], "since", Kind::Str));
-            o.push(opt_d(&["--min-size"], "min_size", Kind::Float, Val::Float(0.0)));
+            o.push(opt_d(
+                &["--min-size"],
+                "min_size",
+                Kind::Float,
+                Val::Float(0.0),
+            ));
             o.push(opt_d(&["--top"], "top", Kind::Int, Val::Int(100)));
             o.push(opt(&["--db"], "db", Kind::Str));
             scan_opts(&mut o);
@@ -153,8 +187,18 @@ fn spec_for(cmd: &str) -> Option<Spec> {
         "find" => {
             pos = vec![p("path", PosKind::One)];
             o.push(opt(&["--name"], "name", Kind::Str));
-            o.push(opt_d(&["--min-size"], "min_size", Kind::Float, Val::Float(0.0)));
-            o.push(opt_d(&["--max-size"], "max_size", Kind::Float, Val::Float(0.0)));
+            o.push(opt_d(
+                &["--min-size"],
+                "min_size",
+                Kind::Float,
+                Val::Float(0.0),
+            ));
+            o.push(opt_d(
+                &["--max-size"],
+                "max_size",
+                Kind::Float,
+                Val::Float(0.0),
+            ));
             o.push(opt(&["--days"], "days", Kind::Float));
             o.push(opt(&["--type"], "ftype", Kind::Choice(&["f", "d"])));
             o.push(opt_d(&["--limit"], "limit", Kind::Int, Val::Int(200)));
@@ -169,7 +213,12 @@ fn spec_for(cmd: &str) -> Option<Spec> {
             o.push(opt_d(&["--max"], "max", Kind::Int, Val::Int(0)));
             o.push(flag(&["-l", "--files-only"]));
             o.push(flag(&["-a", "--binary"]));
-            o.push(opt_d(&["--max-file-size"], "max_file_size", Kind::Float, Val::Float(64.0)));
+            o.push(opt_d(
+                &["--max-file-size"],
+                "max_file_size",
+                Kind::Float,
+                Val::Float(64.0),
+            ));
             fmt_opts(&mut o);
         }
         "read" => {
@@ -200,14 +249,24 @@ fn spec_for(cmd: &str) -> Option<Spec> {
         }
         "watch" => {
             pos = vec![p("path", PosKind::One)];
-            o.push(opt_d(&["--seconds"], "seconds", Kind::Float, Val::Float(30.0)));
+            o.push(opt_d(
+                &["--seconds"],
+                "seconds",
+                Kind::Float,
+                Val::Float(30.0),
+            ));
             o.push(opt_d(&["--top"], "top", Kind::Int, Val::Int(30)));
             o.push(opt_d(&["--min-delta"], "min_delta", Kind::Int, Val::Int(0)));
             fmt_opts(&mut o);
         }
         "usn" => {
             pos = vec![];
-            o.push(opt_d(&["--drive"], "drive", Kind::Str, Val::Str("C".into())));
+            o.push(opt_d(
+                &["--drive"],
+                "drive",
+                Kind::Str,
+                Val::Str("C".into()),
+            ));
             o.push(opt_req(&["--since"], "since"));
             o.push(flag(&["--no-paths"]));
             o.push(opt_d(&["--top"], "top", Kind::Int, Val::Int(500)));
@@ -215,13 +274,23 @@ fn spec_for(cmd: &str) -> Option<Spec> {
         }
         "run" => {
             pos = vec![p("cmd", PosKind::Plus)];
-            o.push(opt_d(&["--shell"], "shell", Kind::Choice(&["none", "sh", "bash", "cmd", "ps", "pwsh"]), Val::Str("none".into())));
+            o.push(opt_d(
+                &["--shell"],
+                "shell",
+                Kind::Choice(&["none", "sh", "bash", "cmd", "ps", "pwsh"]),
+                Val::Str("none".into()),
+            ));
             o.push(opt(&["-C", "--cwd"], "cwd", Kind::Str));
             o.push(opt(&["--timeout"], "timeout", Kind::Float));
             o.push(opt(&["--stdin"], "stdin", Kind::Str));
             o.push(opt(&["--stdin-file"], "stdin_file", Kind::Str));
             o.push(opt(&["--env"], "env", Kind::Append));
-            o.push(opt_d(&["--max-bytes"], "max_bytes", Kind::Int, Val::Int(196608)));
+            o.push(opt_d(
+                &["--max-bytes"],
+                "max_bytes",
+                Kind::Int,
+                Val::Int(196608),
+            ));
             o.push(flag(&["--elevate"]));
             fmt_opts(&mut o);
         }
@@ -275,7 +344,12 @@ fn spec_for(cmd: &str) -> Option<Spec> {
         }
         "eventlog" => {
             pos = vec![];
-            o.push(opt_d(&["--log"], "log", Kind::Str, Val::Str("Application".into())));
+            o.push(opt_d(
+                &["--log"],
+                "log",
+                Kind::Str,
+                Val::Str("Application".into()),
+            ));
             o.push(opt_d(&["--max"], "max", Kind::Int, Val::Int(50)));
             o.push(opt(&["--level"], "level", Kind::Int));
             o.push(opt(&["--event-id"], "event_id", Kind::Int));
@@ -337,7 +411,12 @@ fn spec_for(cmd: &str) -> Option<Spec> {
         "fetch" => {
             pos = vec![p("url", PosKind::One)];
             o.push(opt(&["--out"], "out", Kind::Str));
-            o.push(opt_d(&["--timeout"], "timeout", Kind::Float, Val::Float(30.0)));
+            o.push(opt_d(
+                &["--timeout"],
+                "timeout",
+                Kind::Float,
+                Val::Float(30.0),
+            ));
             o.push(opt(&["--header"], "header", Kind::Append));
             fmt_opts(&mut o);
         }
@@ -366,7 +445,10 @@ fn spec_for(cmd: &str) -> Option<Spec> {
 }
 
 fn derive_dest(names: &[&'static str]) -> String {
-    let nm = names.iter().find(|n| n.starts_with("--")).unwrap_or(&names[0]);
+    let nm = names
+        .iter()
+        .find(|n| n.starts_with("--"))
+        .unwrap_or(&names[0]);
     nm.trim_start_matches('-').replace('-', "_")
 }
 
@@ -424,7 +506,11 @@ fn parse_cli(cmd: &str, argv: &[String]) -> Result<Args, String> {
     let mut short_map: HashMap<char, usize> = HashMap::new();
     let mut required: Vec<(String, usize)> = Vec::new();
     for (idx, opt) in spec.opts.iter().enumerate() {
-        let dest = if opt.dest.is_empty() { derive_dest(opt.names) } else { opt.dest.to_string() };
+        let dest = if opt.dest.is_empty() {
+            derive_dest(opt.names)
+        } else {
+            opt.dest.to_string()
+        };
         if let Some(d) = &opt.default {
             a.put(&dest, d.clone());
         }
@@ -447,7 +533,12 @@ fn parse_cli(cmd: &str, argv: &[String]) -> Result<Args, String> {
     while i < argv.len() {
         let t = argv[i].as_str();
         i += 1;
-        if end_opts || t == "-" || !t.starts_with('-') || t.len() == 1 || t.as_bytes()[1].is_ascii_digit() {
+        if end_opts
+            || t == "-"
+            || !t.starts_with('-')
+            || t.len() == 1
+            || t.as_bytes()[1].is_ascii_digit()
+        {
             pos.push(t.to_string());
             continue;
         }
@@ -463,7 +554,8 @@ fn parse_cli(cmd: &str, argv: &[String]) -> Result<Args, String> {
             let idx = if let Some(&ix) = long_map.get(&name) {
                 ix
             } else {
-                let cands: Vec<&String> = long_map.keys().filter(|k| k.starts_with(&name)).collect();
+                let cands: Vec<&String> =
+                    long_map.keys().filter(|k| k.starts_with(&name)).collect();
                 if cands.len() == 1 {
                     long_map[cands[0]]
                 } else {
@@ -474,7 +566,10 @@ fn parse_cli(cmd: &str, argv: &[String]) -> Result<Args, String> {
             let dest = &dests[idx];
             if matches!(opt.kind, Kind::Flag) {
                 if let Some(iv) = iv {
-                    return Err(format!("argument {}: ignored explicit argument '{}'", name, iv));
+                    return Err(format!(
+                        "argument {}: ignored explicit argument '{}'",
+                        name, iv
+                    ));
                 }
                 a.put(dest, Val::Bool(true));
             } else {
@@ -559,7 +654,10 @@ fn parse_cli(cmd: &str, argv: &[String]) -> Result<Args, String> {
         }
     }
     if !missing.is_empty() {
-        return Err(format!("the following arguments are required: {}", missing.join(", ")));
+        return Err(format!(
+            "the following arguments are required: {}",
+            missing.join(", ")
+        ));
     }
     if pi < pos.len() {
         return Err(format!("unrecognized arguments: {}", pos[pi..].join(" ")));
@@ -684,7 +782,10 @@ fn main() {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut err = io::stderr();
-    let mut cx = Ctx { out: &mut out, err: &mut err };
+    let mut cx = Ctx {
+        out: &mut out,
+        err: &mut err,
+    };
     let code = match dispatch(cmd, &a, &mut cx) {
         Ok(c) => c,
         Err(msg) => {

@@ -4,13 +4,11 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::du::{rollup, Pair};
-use crate::fsops::{
-    abspath_str, basename_str, classify_entry, dirname_str, Glob,
-};
+use crate::fsops::{abspath_str, basename_str, classify_entry, dirname_str, Glob};
 use crate::util::{
     emit_rows, file_row, fmt_of, human, jnum_f, jnum_i, jnum_u, now_f, now_tstr, obj, parse_since,
     py_fstr, py_json, render_file_rows, round2, tstr, vs_owned, Args, CmdResult, Ctx, VERSION_PY,
@@ -25,8 +23,14 @@ fn open_ro(path: &str) -> Result<Connection, String> {
     if !std::path::Path::new(&ap).exists() {
         return Err(format!("ff: index not found: {}", ap));
     }
-    let conn = Connection::open(&ap).map_err(|e| format!("ff: {}", e))?;
-    conn.execute_batch("PRAGMA query_only=ON").map_err(|e| format!("ff: {}", e))?;
+    // SQLITE_OPEN_READ_ONLY: the file is never writable, and no journal/WAL is created.
+    let conn = Connection::open_with_flags(
+        &ap,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("ff: {}", e))?;
+    conn.execute_batch("PRAGMA query_only=ON")
+        .map_err(|e| format!("ff: {}", e))?;
     Ok(conn)
 }
 
@@ -68,7 +72,8 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
          PRAGMA cache_size=-131072; PRAGMA locking_mode=EXCLUSIVE;",
     )
     .map_err(|e| format!("ff index: {}", e))?;
-    conn.execute_batch(&format!("{}; {}", SCHEMA_ENTRIES, SCHEMA_META)).map_err(|e| format!("ff index: {}", e))?;
+    conn.execute_batch(&format!("{}; {}", SCHEMA_ENTRIES, SCHEMA_META))
+        .map_err(|e| format!("ff index: {}", e))?;
 
     let excl = a.list("exclude");
     let excl_g: Vec<Glob> = excl.iter().map(|p| Glob::new(p, cfg!(windows))).collect();
@@ -84,7 +89,8 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut ins = conn
         .prepare("INSERT OR REPLACE INTO entries VALUES (?,?,?,?)")
         .map_err(|e| format!("ff index: {}", e))?;
-    conn.execute_batch("BEGIN").map_err(|e| format!("ff index: {}", e))?;
+    conn.execute_batch("BEGIN")
+        .map_err(|e| format!("ff index: {}", e))?;
     while let Some(d) = stack.pop() {
         let rd = match fs::read_dir(&d) {
             Ok(r) => r,
@@ -130,15 +136,19 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
             }
             if batch.len() >= 5000 {
                 for (p, kk, s, m) in batch.drain(..) {
-                    ins.execute(params![p, kk, s, m]).map_err(|e| format!("ff index: {}", e))?;
+                    ins.execute(params![p, kk, s, m])
+                        .map_err(|e| format!("ff index: {}", e))?;
                 }
-                conn.execute_batch("COMMIT").map_err(|e| format!("ff index: {}", e))?;
-                conn.execute_batch("BEGIN").map_err(|e| format!("ff index: {}", e))?;
+                conn.execute_batch("COMMIT")
+                    .map_err(|e| format!("ff index: {}", e))?;
+                conn.execute_batch("BEGIN")
+                    .map_err(|e| format!("ff index: {}", e))?;
             }
         }
     }
     for (p, kk, s, m) in batch.drain(..) {
-        ins.execute(params![p, kk, s, m]).map_err(|e| format!("ff index: {}", e))?;
+        ins.execute(params![p, kk, s, m])
+            .map_err(|e| format!("ff index: {}", e))?;
     }
     let elapsed = t0.elapsed().as_secs_f64();
     let meta = vec![
@@ -153,12 +163,16 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
         ("excludes", excl.join(";")),
     ];
     {
-        let mut mi = conn.prepare("INSERT OR REPLACE INTO meta VALUES (?,?)").map_err(|e| format!("ff index: {}", e))?;
+        let mut mi = conn
+            .prepare("INSERT OR REPLACE INTO meta VALUES (?,?)")
+            .map_err(|e| format!("ff index: {}", e))?;
         for (k, v) in &meta {
-            mi.execute(params![k, v]).map_err(|e| format!("ff index: {}", e))?;
+            mi.execute(params![k, v])
+                .map_err(|e| format!("ff index: {}", e))?;
         }
     }
-    conn.execute_batch("COMMIT").map_err(|e| format!("ff index: {}", e))?;
+    conn.execute_batch("COMMIT")
+        .map_err(|e| format!("ff index: {}", e))?;
     drop(ins);
     conn.close().map_err(|(_, e)| format!("ff index: {}", e))?;
     fs::rename(&tmp, &db).map_err(|e| format!("ff index: {}", e))?;
@@ -188,7 +202,11 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
             );
         }
         _ => {
-            let _ = writeln!(cx.out, "indexed\t{}\t{}\t{}\t{:.2}s\t{}", files, dirs, total, elapsed, db);
+            let _ = writeln!(
+                cx.out,
+                "indexed\t{}\t{}\t{}\t{:.2}s\t{}",
+                files, dirs, total, elapsed, db
+            );
         }
     }
     Ok(0)
@@ -205,7 +223,9 @@ struct DiffItem {
 }
 impl Ord for DiffItem {
     fn cmp(&self, o: &Self) -> Ordering {
-        self.abs_delta.cmp(&o.abs_delta).then(self.path.cmp(&o.path))
+        self.abs_delta
+            .cmp(&o.abs_delta)
+            .then(self.path.cmp(&o.path))
     }
 }
 impl PartialOrd for DiffItem {
@@ -255,13 +275,25 @@ pub fn cmd_diff(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
     let mut push = |heap: &mut BinaryHeap<Reverse<DiffItem>>, delta: i64, row: Value| {
         let ad = delta.unsigned_abs();
-        let path = row.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let path = row
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         if heap.len() < top {
-            heap.push(Reverse(DiffItem { abs_delta: ad, path, row }));
+            heap.push(Reverse(DiffItem {
+                abs_delta: ad,
+                path,
+                row,
+            }));
         } else if let Some(Reverse(min_i)) = heap.peek() {
             if ad > min_i.abs_delta {
                 heap.pop();
-                heap.push(Reverse(DiffItem { abs_delta: ad, path, row }));
+                heap.push(Reverse(DiffItem {
+                    abs_delta: ad,
+                    path,
+                    row,
+                }));
             }
         }
     };
@@ -383,36 +415,86 @@ pub fn cmd_diff(a: &Args, cx: &mut Ctx) -> CmdResult {
     let summary = obj(vec![
         ("old", vs_owned(a.str("old"))),
         ("new", vs_owned(a.str("new"))),
-        ("added", obj(vec![("files", jnum_i(cnt["added"].0)), ("bytes", jnum_i(cnt["added"].1))])),
-        ("removed", obj(vec![("files", jnum_i(cnt["removed"].0)), ("bytes", jnum_i(cnt["removed"].1))])),
-        ("grown", obj(vec![("files", jnum_i(cnt["grown"].0)), ("bytes", jnum_i(cnt["grown"].1))])),
-        ("shrunk", obj(vec![("files", jnum_i(cnt["shrunk"].0)), ("bytes", jnum_i(cnt["shrunk"].1))])),
+        (
+            "added",
+            obj(vec![
+                ("files", jnum_i(cnt["added"].0)),
+                ("bytes", jnum_i(cnt["added"].1)),
+            ]),
+        ),
+        (
+            "removed",
+            obj(vec![
+                ("files", jnum_i(cnt["removed"].0)),
+                ("bytes", jnum_i(cnt["removed"].1)),
+            ]),
+        ),
+        (
+            "grown",
+            obj(vec![
+                ("files", jnum_i(cnt["grown"].0)),
+                ("bytes", jnum_i(cnt["grown"].1)),
+            ]),
+        ),
+        (
+            "shrunk",
+            obj(vec![
+                ("files", jnum_i(cnt["shrunk"].0)),
+                ("bytes", jnum_i(cnt["shrunk"].1)),
+            ]),
+        ),
         ("touched", obj(vec![("files", jnum_i(cnt["touched"].0))])),
         ("net_bytes", jnum_i(net)),
     ]);
 
-    emit_rows(cx.out, a, &rows, Some(&summary), &["change", "delta", "old_size", "new_size", "path"], &mut |w, rows, s| {
-        let s = s.unwrap();
-        let g = |p: &str, k: &str| s.get(p).and_then(|v| v.get(k)).and_then(|v| v.as_i64()).unwrap_or(0);
-        let signed = |x: i64| format!("{:+}", x);
-        let _ = writeln!(w, "net\t{}", signed(s.get("net_bytes").and_then(|v| v.as_i64()).unwrap_or(0)));
-        let _ = writeln!(w, "added\t{}\t{}", g("added", "files"), g("added", "bytes"));
-        let _ = writeln!(w, "removed\t{}\t{}", g("removed", "files"), g("removed", "bytes"));
-        let _ = writeln!(w, "grown\t{}\t{}", g("grown", "files"), g("grown", "bytes"));
-        let _ = writeln!(w, "shrunk\t{}\t{}", g("shrunk", "files"), g("shrunk", "bytes"));
-        let _ = writeln!(w, "touched\t{}", g("touched", "files"));
-        for r in rows {
+    emit_rows(
+        cx.out,
+        a,
+        &rows,
+        Some(&summary),
+        &["change", "delta", "old_size", "new_size", "path"],
+        &mut |w, rows, s| {
+            let s = s.unwrap();
+            let g = |p: &str, k: &str| {
+                s.get(p)
+                    .and_then(|v| v.get(k))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+            };
+            let signed = |x: i64| format!("{:+}", x);
             let _ = writeln!(
                 w,
-                "{}\t{}\t{}\t{}\t{}",
-                r.get("change").and_then(|v| v.as_str()).unwrap_or(""),
-                signed(r.get("delta").and_then(|v| v.as_i64()).unwrap_or(0)),
-                r.get("old_size").map(|v| v.to_string()).unwrap_or_default(),
-                r.get("new_size").map(|v| v.to_string()).unwrap_or_default(),
-                r.get("path").and_then(|v| v.as_str()).unwrap_or("")
+                "net\t{}",
+                signed(s.get("net_bytes").and_then(|v| v.as_i64()).unwrap_or(0))
             );
-        }
-    });
+            let _ = writeln!(w, "added\t{}\t{}", g("added", "files"), g("added", "bytes"));
+            let _ = writeln!(
+                w,
+                "removed\t{}\t{}",
+                g("removed", "files"),
+                g("removed", "bytes")
+            );
+            let _ = writeln!(w, "grown\t{}\t{}", g("grown", "files"), g("grown", "bytes"));
+            let _ = writeln!(
+                w,
+                "shrunk\t{}\t{}",
+                g("shrunk", "files"),
+                g("shrunk", "bytes")
+            );
+            let _ = writeln!(w, "touched\t{}", g("touched", "files"));
+            for r in rows {
+                let _ = writeln!(
+                    w,
+                    "{}\t{}\t{}\t{}\t{}",
+                    r.get("change").and_then(|v| v.as_str()).unwrap_or(""),
+                    signed(r.get("delta").and_then(|v| v.as_i64()).unwrap_or(0)),
+                    r.get("old_size").map(|v| v.to_string()).unwrap_or_default(),
+                    r.get("new_size").map(|v| v.to_string()).unwrap_or_default(),
+                    r.get("path").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+        },
+    );
     Ok(0)
 }
 
@@ -460,7 +542,12 @@ pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
         Ok(s) => s,
         Err(e) => return Err(format!("ff query: {}", sql_err_msg(&e))),
     };
-    let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    // query_only + READ_ONLY stop writes, but ATTACH / VACUUM INTO still create files.
+    // Reject anything SQLite itself does not consider a read-only statement.
+    if !stmt.readonly() {
+        return Err("ff query: only read-only statements are allowed".to_string());
+    }
+    let cols: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let limit = a.opt_i("limit").unwrap_or(1000);
     let mut rows: Vec<Value> = Vec::new();
     {
@@ -491,13 +578,24 @@ pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
     match fmt_of(a) {
         "json" => {
             let doc = obj(vec![
-                ("columns", Value::Array(cols.iter().map(|c| vs_owned(c.clone())).collect())),
+                (
+                    "columns",
+                    Value::Array(cols.iter().map(|c| vs_owned(c.clone())).collect()),
+                ),
                 ("items", Value::Array(rows)),
                 ("count", jnum_u(0)),
             ]);
             // count must equal number of items
             let mut d = doc.as_object().unwrap().clone();
-            d.insert("count".into(), jnum_u(d.get("items").and_then(|v| v.as_array()).map(|a| a.len() as u64).unwrap_or(0)));
+            d.insert(
+                "count".into(),
+                jnum_u(
+                    d.get("items")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len() as u64)
+                        .unwrap_or(0),
+                ),
+            );
             let _ = writeln!(cx.out, "{}", py_json(&Value::Object(d)));
         }
         "jsonl" => {
@@ -512,7 +610,13 @@ pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
                     .iter()
                     .map(|c| match r.get(c.as_str()) {
                         Some(Value::Null) | None => String::new(),
-                        Some(Value::Bool(b)) => if *b { "True".into() } else { "False".into() },
+                        Some(Value::Bool(b)) => {
+                            if *b {
+                                "True".into()
+                            } else {
+                                "False".into()
+                            }
+                        }
                         Some(Value::Number(n)) => n.to_string(),
                         Some(Value::String(s)) => s.clone(),
                         Some(other) => py_json(other),
@@ -542,25 +646,39 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
     let depth = a.int_or("depth", 0).max(0) as usize;
     let top = a.int_or("top", 30);
     let is_nt = root.contains('\\') || (root.len() > 1 && root.as_bytes()[1] == b':');
-    let sep_cnt: fn(&str) -> usize = if is_nt { count_slashes_back } else { count_slashes_fwd };
+    let sep_cnt: fn(&str) -> usize = if is_nt {
+        count_slashes_back
+    } else {
+        count_slashes_fwd
+    };
     let depth_of = |p: &str| -> usize {
         if p == root {
             return 0;
         }
-        let rel: &str = if p.starts_with(&root) { &p[root.len()..] } else { p };
+        let rel: &str = if p.starts_with(&root) {
+            &p[root.len()..]
+        } else {
+            p
+        };
         let rel = rel.trim_matches(|c| c == '\\' || c == '/');
         if rel.is_empty() {
             return 0;
         }
         // count only the separator matching sep
-        let c = if is_nt { rel.matches('\\').count() } else { rel.matches('/').count() };
+        let c = if is_nt {
+            rel.matches('\\').count()
+        } else {
+            rel.matches('/').count()
+        };
         c + 1
     };
 
     let mut local: indexmap::IndexMap<String, Pair> = indexmap::IndexMap::new();
     local.insert(root.clone(), (0, 0));
     {
-        let mut stmt = conn.prepare("SELECT path, kind, size FROM entries").map_err(|e| format!("ff: {}", e))?;
+        let mut stmt = conn
+            .prepare("SELECT path, kind, size FROM entries")
+            .map_err(|e| format!("ff: {}", e))?;
         let mut rs = stmt.query([]).map_err(|e| format!("ff: {}", e))?;
         while let Ok(Some(r)) = rs.next() {
             let path: String = r.get(0).unwrap_or_default();
@@ -585,8 +703,10 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
         ("size_h", vs_owned(human(rb))),
     ])];
     if depth >= 1 {
-        let mut sub: Vec<(&String, &Pair)> =
-            rolled.iter().filter(|(k, _)| *k != &root && depth_of(k) <= depth).collect();
+        let mut sub: Vec<(&String, &Pair)> = rolled
+            .iter()
+            .filter(|(k, _)| *k != &root && depth_of(k) <= depth)
+            .collect();
         sub.sort_by(|x, y| y.1 .0.cmp(&x.1 .0));
         if top > 0 {
             sub.truncate(top as usize);
@@ -608,32 +728,39 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
         ("status", vs_owned("index".to_string())),
     ]);
     let _ = sep_cnt;
-    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "bytes", "files"], &mut |w, rows, _| {
-        if let Some(r0) = rows.first() {
-            let _ = writeln!(
-                w,
-                "{}\t{}\t{}",
-                r0.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
-                r0.get("files").map(|v| v.to_string()).unwrap_or_default(),
-                r0.get("path").and_then(|v| v.as_str()).unwrap_or("")
-            );
-        }
-        for r in &rows[1..] {
-            let p = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let rel = if p.starts_with(&root) {
-                crate::fsops::relpath_str(p, &root)
-            } else {
-                p.to_string()
-            };
-            let _ = writeln!(
-                w,
-                "{}\t{}\t{}",
-                r.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
-                r.get("files").map(|v| v.to_string()).unwrap_or_default(),
-                rel
-            );
-        }
-    });
+    emit_rows(
+        cx.out,
+        a,
+        &rows,
+        Some(&summary),
+        &["path", "bytes", "files"],
+        &mut |w, rows, _| {
+            if let Some(r0) = rows.first() {
+                let _ = writeln!(
+                    w,
+                    "{}\t{}\t{}",
+                    r0.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
+                    r0.get("files").map(|v| v.to_string()).unwrap_or_default(),
+                    r0.get("path").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+            for r in &rows[1..] {
+                let p = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let rel = if p.starts_with(&root) {
+                    crate::fsops::relpath_str(p, &root)
+                } else {
+                    p.to_string()
+                };
+                let _ = writeln!(
+                    w,
+                    "{}\t{}\t{}",
+                    r.get("bytes").map(|v| v.to_string()).unwrap_or_default(),
+                    r.get("files").map(|v| v.to_string()).unwrap_or_default(),
+                    rel
+                );
+            }
+        },
+    );
     Ok(0)
 }
 
@@ -653,7 +780,8 @@ pub fn db_big(a: &Args, cx: &mut Ctx) -> CmdResult {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     };
     let mut rs = if let Some(_) = hours {
-        stmt.query(params![cutoff, top]).map_err(|e| format!("ff: {}", e))?
+        stmt.query(params![cutoff, top])
+            .map_err(|e| format!("ff: {}", e))?
     } else {
         stmt.query(params![top]).map_err(|e| format!("ff: {}", e))?
     };
@@ -662,10 +790,18 @@ pub fn db_big(a: &Args, cx: &mut Ctx) -> CmdResult {
             rows.push(file_row(&p, s.max(0) as u64, m));
         }
     }
-    let summary = obj(vec![("db", vs_owned(a.str("db"))), ("status", vs_owned("index".to_string()))]);
-    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "size", "time"], &mut |w, rows, s| {
-        render_file_rows(w, rows, s)
-    });
+    let summary = obj(vec![
+        ("db", vs_owned(a.str("db"))),
+        ("status", vs_owned("index".to_string())),
+    ]);
+    emit_rows(
+        cx.out,
+        a,
+        &rows,
+        Some(&summary),
+        &["path", "size", "time"],
+        &mut |w, rows, s| render_file_rows(w, rows, s),
+    );
     Ok(0)
 }
 
@@ -684,7 +820,9 @@ pub fn db_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
         let mut stmt = conn
             .prepare("SELECT path, size, mtime FROM entries WHERE kind=0 AND mtime >= ? AND size >= ? ORDER BY mtime DESC LIMIT ?")
             .map_err(|e| format!("ff: {}", e))?;
-        let mut rs = stmt.query(params![cutoff as i64, minb, top]).map_err(|e| format!("ff: {}", e))?;
+        let mut rs = stmt
+            .query(params![cutoff as i64, minb, top])
+            .map_err(|e| format!("ff: {}", e))?;
         while let Ok(Some(x)) = rs.next() {
             let p: String = x.get(0).unwrap_or_default();
             let s: i64 = x.get(1).unwrap_or(0);
@@ -692,10 +830,18 @@ pub fn db_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
             rows.push(file_row(&p, s.max(0) as u64, m));
         }
     }
-    let summary = obj(vec![("db", vs_owned(a.str("db"))), ("status", vs_owned("index".to_string()))]);
-    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "size", "time"], &mut |w, rows, s| {
-        render_file_rows(w, rows, s)
-    });
+    let summary = obj(vec![
+        ("db", vs_owned(a.str("db"))),
+        ("status", vs_owned("index".to_string())),
+    ]);
+    emit_rows(
+        cx.out,
+        a,
+        &rows,
+        Some(&summary),
+        &["path", "size", "time"],
+        &mut |w, rows, s| render_file_rows(w, rows, s),
+    );
     Ok(if rows.is_empty() { 3 } else { 0 })
 }
 
@@ -712,7 +858,11 @@ pub fn db_find(a: &Args, cx: &mut Ctx) -> CmdResult {
     let name = a.opt_str("name").filter(|s| !s.is_empty());
     let detail = a.flag("detail");
     let minb = (min_size * 1048576.0) as i64;
-    let maxb: Option<i64> = if max_size != 0.0 { Some((max_size * 1048576.0) as i64) } else { None };
+    let maxb: Option<i64> = if max_size != 0.0 {
+        Some((max_size * 1048576.0) as i64)
+    } else {
+        None
+    };
     let cutoff: Option<f64> = days.map(|d| now_f() - d * 86400.0);
     let matcher = name.as_ref().map(|p| Glob::new(p, cfg!(windows)));
 
@@ -776,18 +926,25 @@ pub fn db_find(a: &Args, cx: &mut Ctx) -> CmdResult {
         ("status", vs_owned("index".to_string())),
         ("truncated", Value::Bool(truncated)),
     ]);
-    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "kind", "size", "time"], &mut move |w, rows, _| {
-        for r in rows {
-            let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if detail {
-                let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("f");
-                let size = r.get("size").map(|v| v.to_string()).unwrap_or_default();
-                let time = r.get("time").and_then(|v| v.as_str()).unwrap_or("");
-                let _ = writeln!(w, "{}\t{}\t{}\t{}", kind, size, time, path);
-            } else {
-                let _ = writeln!(w, "{}", path);
+    emit_rows(
+        cx.out,
+        a,
+        &rows,
+        Some(&summary),
+        &["path", "kind", "size", "time"],
+        &mut move |w, rows, _| {
+            for r in rows {
+                let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if detail {
+                    let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("f");
+                    let size = r.get("size").map(|v| v.to_string()).unwrap_or_default();
+                    let time = r.get("time").and_then(|v| v.as_str()).unwrap_or("");
+                    let _ = writeln!(w, "{}\t{}\t{}\t{}", kind, size, time, path);
+                } else {
+                    let _ = writeln!(w, "{}", path);
+                }
             }
-        }
-    });
+        },
+    );
     Ok(if rows.is_empty() { 3 } else { 0 })
 }

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — security & correctness hardening (second external review)
+
+- **Bundled SQLite upgraded**: `rusqlite` 0.32 → 0.41 (`libsqlite3-sys` 0.30.1 → 0.39.1, SQLite 3.54.1; fixes CVE-2026-119375 / RUSTSEC-2026-0459). MSRV is now Rust 1.89.
+- **No CWD executable hijack**: system tools are started by absolute path (`%SystemRoot%\explorer.exe`, `%SystemRoot%\System32\{cmd,taskkill,curl,schtasks,powershell}.exe`); `pwsh`/`sh`/`bash` are resolved through PATH manually instead of CreateProcess's CWD-first search; `restart`'s detached `__relaunch` helper uses the absolute explorer path.
+- **`grep`**: the parallel prefix-prefilter scan now overlaps chunk windows by the longest required prefix, so matches straddling a chunk boundary on large files are no longer missed; an empty pattern is rejected with a normal error (previously panicked via `windows(0)` on >32 MB text with `ignore_case`, or looped in the binary path); zero-length needles cannot stall scans.
+- **`run`**: timeout is enforced with a Windows Job Object (whole process tree, including grandchildren that inherit stdout/stderr after the direct child exits) and also bounds the pipe-reader wait; fallback `taskkill` uses its absolute path. `--elevate` now actually redirects stdin, honours `max_bytes`, captures `ps`/`pwsh` output (missing newline fix), and kills the elevated tree / waits before cleanup on timeout.
+- **`query` / `--db` readers**: connections are opened with `SQLITE_OPEN_READ_ONLY`, and `query` rejects statements SQLite does not classify as read-only (`ATTACH`, `VACUUM INTO`, DML, ...).
+- **`clip`**: the clipboard text scan is bounded by `GlobalSize` (no out-of-bounds read on a non-NUL-terminated CF_UNICODETEXT).
+- **`restart`**: creation time is captured in the snapshot, verified when opening, and target handles are held until `TerminateProcess` (PID-reuse safe, same approach as `job`).
+- **`rm --trash`**: now requires `-r` for directories just like permanent delete (matches the tool description).
+- **MCP/docs**: `grep.pattern` schema has `minLength: 1`; `restart` description no longer claims WMI (it is the detached helper since 3.2.0); README test count updated.
+- **Tests**: `tests/test_ffr.py` is now 50 checks and adds regressions for parallel grep boundaries, empty-pattern rejection (CLI + MCP), read-only query, CWD-hijack (cmd/powershell), inherited-pipe timeout, held-handle restart and `rm --trash`.
+- **CI / style**: actions pinned to commit SHAs, `permissions: contents: read`, `cargo fmt --check` gate, `cargo audit` step; the tree is now `cargo fmt` clean.
+
 ## 3.3.0 — 2026-12-26
 
 Security & robustness hardening (from an external review):

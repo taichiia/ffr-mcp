@@ -24,7 +24,10 @@ pub struct Args {
 
 impl Args {
     pub fn new(cmd: &str) -> Args {
-        Args { cmd: cmd.to_string(), v: HashMap::new() }
+        Args {
+            cmd: cmd.to_string(),
+            v: HashMap::new(),
+        }
     }
     pub fn put(&mut self, k: &str, val: Val) {
         self.v.insert(k.to_string(), val);
@@ -116,7 +119,10 @@ pub fn budget_arg(a: &Args) -> Result<Option<f64>, String> {
         None => Ok(None),
         Some(b) => {
             if !b.is_finite() || b < 0.0 || b > 86400.0 {
-                return Err(format!("ff: --budget must be a finite number of seconds in 0..86400 (got {})", b));
+                return Err(format!(
+                    "ff: --budget must be a finite number of seconds in 0..86400 (got {})",
+                    b
+                ));
             }
             Ok(if b == 0.0 { None } else { Some(b) })
         }
@@ -162,12 +168,18 @@ pub fn now_tstr() -> String {
 
 pub fn now_secs() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 pub fn now_f() -> f64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 pub fn parse_since(s: &str) -> Result<f64, String> {
@@ -316,8 +328,7 @@ pub fn emit_rows(
             };
             let _ = writeln!(out, "{}", cols.join("\t"));
             for r in rows {
-                let cells: Vec<String> =
-                    cols.iter().map(|c| tsv_cell(r.get(c.as_str()))).collect();
+                let cells: Vec<String> = cols.iter().map(|c| tsv_cell(r.get(c.as_str()))).collect();
                 let _ = writeln!(out, "{}", cells.join("\t"));
             }
         }
@@ -333,7 +344,12 @@ pub fn round2(x: f64) -> f64 {
 /// Python str(float): integral floats keep a ".0" suffix (e.g. 1.0 -> "1.0").
 pub fn py_fstr(x: f64) -> String {
     let s = x.to_string();
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') && !s.contains("inf") && !s.contains("NaN") {
+    if !s.contains('.')
+        && !s.contains('e')
+        && !s.contains('E')
+        && !s.contains("inf")
+        && !s.contains("NaN")
+    {
         format!("{}.0", s)
     } else {
         s
@@ -347,7 +363,9 @@ pub fn jnum_i(v: i64) -> Value {
     Value::Number(v.into())
 }
 pub fn jnum_f(v: f64) -> Value {
-    serde_json::Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null)
+    serde_json::Number::from_f64(v)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
 }
 
 /// Build an object with keys in the given (insertion) order.
@@ -388,4 +406,87 @@ pub fn render_file_rows(w: &mut dyn Write, rows: &[Value], _s: Option<&Value>) {
             r.get("path").and_then(|v| v.as_str()).unwrap_or("")
         );
     }
+}
+
+// --------------------------------------------------------------------------- //
+// system program resolution: never hand a bare system-tool name to
+// CreateProcess/Command/ShellExecute. Windows searches the parent's current
+// directory before System32, so a planted explorer.exe/cmd.exe/curl.exe in the
+// process CWD would run instead of the real tool.
+// --------------------------------------------------------------------------- //
+#[cfg(windows)]
+fn win_known_dir(which: u32) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetWindowsDirectoryW(buf: *mut u16, size: u32) -> u32;
+        fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
+    }
+    let mut buf = [0u16; 520];
+    let n = unsafe {
+        if which == 0 {
+            GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
+        } else {
+            GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
+        }
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+/// Absolute `%SystemRoot%\<name>` (e.g. explorer.exe lives in the Windows dir).
+pub fn win_dir_path(name: &str) -> String {
+    #[cfg(windows)]
+    if let Some(d) = win_known_dir(0) {
+        return format!("{}\\{}", d.trim_end_matches('\\'), name);
+    }
+    name.to_string()
+}
+
+/// Absolute `%SystemRoot%\System32\<name>`.
+pub fn sys32_path(name: &str) -> String {
+    #[cfg(windows)]
+    if let Some(d) = win_known_dir(1) {
+        return format!("{}\\{}", d.trim_end_matches('\\'), name);
+    }
+    name.to_string()
+}
+
+/// Absolute Windows PowerShell path (falls back to the bare name).
+pub fn powershell_path() -> String {
+    #[cfg(windows)]
+    {
+        let p = sys32_path("WindowsPowerShell\\v1.0\\powershell.exe");
+        if std::path::Path::new(&p).is_file() {
+            return p;
+        }
+        "powershell.exe".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "pwsh".to_string()
+    }
+}
+
+/// Resolve a non-system program (pwsh, sh, bash) against PATH manually, never
+/// the CWD that CreateProcess would search first. Returns `name` unchanged when
+/// it contains a path separator or is not found.
+pub fn path_lookup(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        if !name.contains(['\\', '/']) {
+            if let Some(path) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path) {
+                    for cand in [dir.join(name), dir.join(format!("{}.exe", name))] {
+                        if cand.is_file() {
+                            return cand.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    name.to_string()
 }

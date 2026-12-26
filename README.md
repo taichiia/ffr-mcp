@@ -8,7 +8,7 @@
 - **CLI** with the same commands — `ffr.exe grep ERROR C:\logs --ignore-case`.
 - **One-shot caller** — `ffr.exe call TOOL '{json}'`.
 
-Everything is native Windows API (no Python/Electron runtime). 
+Everything is native Windows API (no Python/Electron runtime).
 
 ## Why ffr
 
@@ -183,7 +183,7 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 | `fetch` | HTTP(S) request via the host's curl (`out`, `timeout`, `header`). `http://`/`https://` only, protocols restricted, max 10 redirects. |
 | `job` | Background jobs: `start` (`cmd`, `name`, `cwd`, `shell`), `list`, `logs` (streams; `tail`, `err`), `stop` (verifies process creation time — PID-reuse safe), `clean`. Logs live in `%TEMP%\ffjobs`. |
 | `batch` | Run several tool calls in one round trip: `calls=[{tool, args}, ...]` → `{"results": [{tool, ok, code, text}, ...]}`. |
-| `restart` | Kill all processes matching `name` (e.g. `notepad`, `claude`, `codex`) or `pid`, then delay-relaunch the main instance (`wait` seconds, default 2) with its original command line; MSIX/Store apps are relaunched through `explorer shell:AppsFolder\<AUMID>`. `relaunch=false` kills only; `dry_run` previews. Critical system processes and itself are refused. |
+| `restart` | Kill all processes matching `name` (e.g. `notepad`, `claude`, `codex`) or `pid`, then delay-relaunch the main instance (`wait` seconds, default 2) with its original command line; MSIX/Store apps are relaunched through `explorer.exe shell:AppsFolder\<AUMID>`. `relaunch=false` kills only; `dry_run` previews. Critical system processes and itself are refused. |
 
 ## Safety & behaviour notes
 
@@ -200,7 +200,7 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-38 checks: MCP protocol negotiation / tool schema / stdin guards, filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Needs a Windows desktop session; no admin rights required.
+50 checks: MCP protocol negotiation / tool schema / stdin guards, filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), cwd-hijack and grep boundary/empty-pattern regressions, query read-only (ATTACH / VACUUM INTO), run tree-timeout, restart creation-time kill, and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Needs a Windows desktop session; no admin rights required.
 
 ## Keywords / topics
 

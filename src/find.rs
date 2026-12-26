@@ -35,23 +35,48 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
     let need_stat = need_size || need_time || detail;
     let cutoff_ns: Option<i64> = days.map(|d| ((now_f() - d * 86400.0) * 1e9) as i64);
     let minb = (min_size * 1048576.0) as u64;
-    let maxb: Option<u64> = if max_size != 0.0 { Some((max_size * 1048576.0) as u64) } else { None };
+    let maxb: Option<u64> = if max_size != 0.0 {
+        Some((max_size * 1048576.0) as u64)
+    } else {
+        None
+    };
 
     let budget = crate::util::budget_arg(a)?;
-    let use_state =
-        budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
-    let sp: Option<String> = if use_state { Some(resolve_state(a, "find", &root)) } else { None };
+    let use_state = budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
+    let sp: Option<String> = if use_state {
+        Some(resolve_state(a, "find", &root))
+    } else {
+        None
+    };
     let mut st0 = match &sp {
         Some(p) => load_state(p, "find", &root),
         None => None,
     };
 
     let sig = obj(vec![
-        ("name", match &name_raw { Some(s) => vs_owned(s.clone()), None => Value::Null }),
+        (
+            "name",
+            match &name_raw {
+                Some(s) => vs_owned(s.clone()),
+                None => Value::Null,
+            },
+        ),
         ("min_size", jnum_f(min_size)),
         ("max_size", jnum_f(max_size)),
-        ("days", match days_raw { Some(d) => jnum_f(d), None => Value::Null }),
-        ("ftype", match &ftype_raw { Some(s) => vs_owned(s.clone()), None => Value::Null }),
+        (
+            "days",
+            match days_raw {
+                Some(d) => jnum_f(d),
+                None => Value::Null,
+            },
+        ),
+        (
+            "ftype",
+            match &ftype_raw {
+                Some(s) => vs_owned(s.clone()),
+                None => Value::Null,
+            },
+        ),
         ("limit", jnum_i(limit)),
     ]);
     if let Some(st) = &st0 {
@@ -72,10 +97,17 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
         }
         errors = st.get("errors").and_then(|v| v.as_i64()).unwrap_or(0);
         scanned = st.get("scanned").and_then(|v| v.as_u64()).unwrap_or(0);
-        started = st.get("started").and_then(|v| v.as_f64()).unwrap_or(started);
+        started = st
+            .get("started")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(started);
         elapsed0 = st.get("elapsed").and_then(|v| v.as_f64()).unwrap_or(0.0);
         if let Some(arr) = st.get("pending").and_then(|v| v.as_array()) {
-            pending = Some(arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+            pending = Some(
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect(),
+            );
         }
     }
 
@@ -167,7 +199,10 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
                 ("cmd", vs_owned("find".to_string())),
                 ("root", vs_owned(root.clone())),
                 ("sig", sig.clone()),
-                ("pending", Value::Array(q.pending().into_iter().map(Value::String).collect())),
+                (
+                    "pending",
+                    Value::Array(q.pending().into_iter().map(Value::String).collect()),
+                ),
                 ("results", Value::Array(results.clone())),
                 ("errors", jnum_i(errors)),
                 ("scanned", jnum_u(scanned)),
@@ -187,7 +222,14 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
     sm.insert("errors".into(), jnum_i(errors));
     sm.insert("truncated".into(), Value::Bool(truncated));
     sm.insert("elapsed_s".into(), jnum_f(round2(elapsed)));
-    sm.insert("status".into(), vs_owned(if paused { "paused".to_string() } else { "complete".to_string() }));
+    sm.insert(
+        "status".into(),
+        vs_owned(if paused {
+            "paused".to_string()
+        } else {
+            "complete".to_string()
+        }),
+    );
     if paused {
         sm.insert("pending_dirs".into(), jnum_u(q.pending().len() as u64));
         if let Some(p) = &sp {
@@ -202,24 +244,31 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
         );
     }
     let summary = Value::Object(sm);
-    emit_rows(cx.out, a, &results, Some(&summary), &["path", "kind", "size", "time"], &mut move |w, rows, _| {
-        for r in rows {
-            let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if detail_flag {
-                let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("f");
-                let size = match r.get("size") {
-                    Some(v) => v.to_string(),
-                    None => String::new(),
-                };
-                let time = match r.get("time") {
-                    Some(v) => v.as_str().unwrap_or("").to_string(),
-                    None => String::new(),
-                };
-                let _ = writeln!(w, "{}\t{}\t{}\t{}", kind, size, time, path);
-            } else {
-                let _ = writeln!(w, "{}", path);
+    emit_rows(
+        cx.out,
+        a,
+        &results,
+        Some(&summary),
+        &["path", "kind", "size", "time"],
+        &mut move |w, rows, _| {
+            for r in rows {
+                let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if detail_flag {
+                    let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("f");
+                    let size = match r.get("size") {
+                        Some(v) => v.to_string(),
+                        None => String::new(),
+                    };
+                    let time = match r.get("time") {
+                        Some(v) => v.as_str().unwrap_or("").to_string(),
+                        None => String::new(),
+                    };
+                    let _ = writeln!(w, "{}\t{}\t{}\t{}", kind, size, time, path);
+                } else {
+                    let _ = writeln!(w, "{}", path);
+                }
             }
-        }
-    });
+        },
+    );
     Ok(if results.is_empty() { 3 } else { 0 })
 }

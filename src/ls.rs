@@ -6,7 +6,9 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::fsops::{abspath_str, mtime_secs, py_abspath};
-use crate::util::{emit_rows, human, jnum_i, jnum_u, obj, py_oserr, tstr, vs_owned, Args, CmdResult, Ctx};
+use crate::util::{
+    emit_rows, human, jnum_i, jnum_u, obj, py_oserr, tstr, vs_owned, Args, CmdResult, Ctx,
+};
 
 struct LsRow {
     name: String,
@@ -20,7 +22,11 @@ struct LsRow {
 pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
     let path = a.str("path");
     let sort = a.str("sort"); // "" if missing
-    let sort = if sort.is_empty() { "name".to_string() } else { sort };
+    let sort = if sort.is_empty() {
+        "name".to_string()
+    } else {
+        sort
+    };
     let long = a.flag("long") || sort == "size" || sort == "time";
     let reverse = a.flag("reverse");
     let limit = a.int_or("limit", 0).max(0) as usize;
@@ -39,7 +45,10 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
         let name = e.file_name().to_string_lossy().into_owned();
         let ft = e.file_type().ok();
         let is_link = ft.as_ref().map(|t| t.is_symlink()).unwrap_or(false);
-        let is_dir = ft.as_ref().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false);
+        let is_dir = ft
+            .as_ref()
+            .map(|t| t.is_dir() && !t.is_symlink())
+            .unwrap_or(false);
         let kind = if is_link {
             'l'
         } else if is_dir {
@@ -48,7 +57,11 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
             'f'
         };
         let need_path = !text || (long && is_link);
-        let path_s = if need_path { e.path().to_string_lossy().into_owned() } else { String::new() };
+        let path_s = if need_path {
+            e.path().to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
         let mut size: Option<u64> = None;
         let mut mtime: i64 = 0;
         let mut time = String::from("-");
@@ -71,7 +84,14 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
                 }
             }
         }
-        rows.push(LsRow { name, kind, path: path_s, size, mtime, time });
+        rows.push(LsRow {
+            name,
+            kind,
+            path: path_s,
+            size,
+            mtime,
+            time,
+        });
     }
 
     match sort.as_str() {
@@ -94,14 +114,22 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
             if long {
                 let kc = if r.kind == 'd' { 'd' } else { 'f' };
                 match r.size {
-                    Some(v) => { let _ = write!(out, "{}\t{}\t{}\t", kc, v, r.time); }
-                    None => { let _ = write!(out, "{}\tNone\t{}\t", kc, r.time); }
+                    Some(v) => {
+                        let _ = write!(out, "{}\t{}\t{}\t", kc, v, r.time);
+                    }
+                    None => {
+                        let _ = write!(out, "{}\tNone\t{}\t", kc, r.time);
+                    }
                 }
             }
             let _ = out.write_all(r.name.as_bytes());
-            if r.kind == 'd' { let _ = out.write_all(b"/\n"); }
-            else if r.kind == 'l' { let _ = out.write_all(b"@\n"); }
-            else { let _ = out.write_all(b"\n"); }
+            if r.kind == 'd' {
+                let _ = out.write_all(b"/\n");
+            } else if r.kind == 'l' {
+                let _ = out.write_all(b"@\n");
+            } else {
+                let _ = out.write_all(b"\n");
+            }
         }
         return Ok(0);
     }
@@ -116,7 +144,13 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
                 ("path", vs_owned(r.path.clone())),
             ];
             if long {
-                pairs.push(("size", match r.size { Some(v) => jnum_u(v), None => Value::Null }));
+                pairs.push((
+                    "size",
+                    match r.size {
+                        Some(v) => jnum_u(v),
+                        None => Value::Null,
+                    },
+                ));
                 pairs.push(("mtime", jnum_i(r.mtime)));
                 pairs.push(("time", vs_owned(r.time.clone())));
             }
@@ -128,35 +162,42 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
         ("truncated", Value::Bool(truncated)),
     ]);
 
-    emit_rows(cx.out, a, &jrows, Some(&summary), &["name", "kind", "size", "time", "path"], &mut |w, rows, _| {
-        for r in rows {
-            let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("f");
-            let mut nm = name.to_string();
-            if kind == "d" {
-                nm.push('/');
-            } else if kind == "l" {
-                nm.push('@');
+    emit_rows(
+        cx.out,
+        a,
+        &jrows,
+        Some(&summary),
+        &["name", "kind", "size", "time", "path"],
+        &mut |w, rows, _| {
+            for r in rows {
+                let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("f");
+                let mut nm = name.to_string();
+                if kind == "d" {
+                    nm.push('/');
+                } else if kind == "l" {
+                    nm.push('@');
+                }
+                if long {
+                    let sz = match r.get("size") {
+                        Some(Value::Null) | None => "None".to_string(),
+                        Some(v) => v.to_string(),
+                    };
+                    let time = r.get("time").and_then(|v| v.as_str()).unwrap_or("-");
+                    let _ = writeln!(
+                        w,
+                        "{}\t{}\t{}\t{}",
+                        if kind == "d" { 'd' } else { 'f' },
+                        sz,
+                        time,
+                        nm
+                    );
+                } else {
+                    let _ = writeln!(w, "{}", nm);
+                }
             }
-            if long {
-                let sz = match r.get("size") {
-                    Some(Value::Null) | None => "None".to_string(),
-                    Some(v) => v.to_string(),
-                };
-                let time = r.get("time").and_then(|v| v.as_str()).unwrap_or("-");
-                let _ = writeln!(
-                    w,
-                    "{}\t{}\t{}\t{}",
-                    if kind == "d" { 'd' } else { 'f' },
-                    sz,
-                    time,
-                    nm
-                );
-            } else {
-                let _ = writeln!(w, "{}", nm);
-            }
-        }
-    });
+        },
+    );
     Ok(0)
 }
 
@@ -173,7 +214,14 @@ pub fn cmd_stat(a: &Args, cx: &mut Ctx) -> CmdResult {
                 rows.push(obj(vec![
                     ("path", vs_owned(ap)),
                     ("exists", Value::Bool(true)),
-                    ("kind", vs_owned(if isd { "d".to_string() } else { "f".to_string() })),
+                    (
+                        "kind",
+                        vs_owned(if isd {
+                            "d".to_string()
+                        } else {
+                            "f".to_string()
+                        }),
+                    ),
                     ("size", jnum_u(if isd { 0 } else { size })),
                     ("size_h", vs_owned(human(size))),
                     ("mtime", jnum_i(mtime)),
@@ -189,24 +237,31 @@ pub fn cmd_stat(a: &Args, cx: &mut Ctx) -> CmdResult {
             }
         }
     }
-    emit_rows(cx.out, a, &rows, None, &["path", "exists", "kind", "size", "time"], &mut |w, rows, _| {
-        for r in rows {
-            let exists = r.get("exists").and_then(|v| v.as_bool()).unwrap_or(false);
-            let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if exists {
-                let _ = writeln!(
-                    w,
-                    "{}\t{}\t{}\t{}",
-                    r.get("kind").and_then(|v| v.as_str()).unwrap_or("f"),
-                    r.get("size").map(|v| v.to_string()).unwrap_or_default(),
-                    r.get("time").and_then(|v| v.as_str()).unwrap_or("-"),
-                    path
-                );
-            } else {
-                let _ = writeln!(w, "MISSING\t{}", path);
+    emit_rows(
+        cx.out,
+        a,
+        &rows,
+        None,
+        &["path", "exists", "kind", "size", "time"],
+        &mut |w, rows, _| {
+            for r in rows {
+                let exists = r.get("exists").and_then(|v| v.as_bool()).unwrap_or(false);
+                let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if exists {
+                    let _ = writeln!(
+                        w,
+                        "{}\t{}\t{}\t{}",
+                        r.get("kind").and_then(|v| v.as_str()).unwrap_or("f"),
+                        r.get("size").map(|v| v.to_string()).unwrap_or_default(),
+                        r.get("time").and_then(|v| v.as_str()).unwrap_or("-"),
+                        path
+                    );
+                } else {
+                    let _ = writeln!(w, "MISSING\t{}", path);
+                }
             }
-        }
-    });
+        },
+    );
     let _ = py_abspath; // keep import used on all cfgs
     Ok(0)
 }

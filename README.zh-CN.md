@@ -10,6 +10,8 @@
 - **命令行** — 与 MCP 工具同名的命令：`ffr.exe grep ERROR C:\logs --ignore-case`。
 - **单次调用** — `ffr.exe call TOOL '{json}'`。
 
+全原生 Windows API 实现（无 Python/Electron/Node 运行时）。
+
 ## 为什么选 ffr
 
 - **快**：进程启动 ~10 ms（比 `findstr` 还快）；流式 `grep` 在大日志和上千个小文件上都快于 `findstr`；`report` 一次遍历给出全部结论（不用扫五遍）。
@@ -183,7 +185,7 @@ ffr tools
 | `fetch` | 经主机 curl 发 HTTP(S) 请求（`out`、`timeout`、`header`）。仅 `http://`/`https://`，协议受限，最多 10 次重定向。 |
 | `job` | 后台任务：`start`（`cmd`、`name`、`cwd`、`shell`）、`list`、`logs`（流式；`tail`、`err`）、`stop`（核验进程创建时间，防 PID 复用）、`clean`。日志在 `%TEMP%\ffjobs`。 |
 | `batch` | 一次往返执行多个工具调用：`calls=[{tool, args}, ...]` → `{"results": [{tool, ok, code, text}, ...]}`。 |
-| `restart` | 按名字（如 `notepad`、`claude`、`codex`）或 `pid` 杀掉全部匹配进程（有系统关键进程护栏），`wait` 秒（默认 2）后按原始命令行重新拉起主实例；MSIX/Store 打包应用走 `explorer shell:AppsFolder\<AUMID>` 激活。`relaunch=false` 只杀；`dry_run` 预演。 |
+| `restart` | 按名字（如 `notepad`、`claude`、`codex`）或 `pid` 杀掉全部匹配进程（有系统关键进程护栏），`wait` 秒（默认 2）后按原始命令行重新拉起主实例；MSIX/Store 打包应用走 `explorer.exe shell:AppsFolder\<AUMID>` 激活。`relaunch=false` 只杀；`dry_run` 预演。 |
 
 ## 安全与行为说明
 
@@ -200,7 +202,7 @@ ffr tools
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-38 项检查：MCP 协议协商 / 工具 schema / stdin 防护，文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。需要 Windows 桌面会话，不需要管理员。
+50 项检查：MCP 协议协商 / 工具 schema / stdin 防护，文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持与 grep 边界/空模式回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。需要 Windows 桌面会话，不需要管理员。
 
 ## 关键词 / Topics
 

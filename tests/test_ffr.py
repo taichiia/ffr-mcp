@@ -257,6 +257,95 @@ def main():
     el = time.time() - t0
     check("run timeout kills tree fast", rc == 124 and el < 4.0, (rc, round(el, 2)))
 
+    # timeout also bounds descendants that inherit stdout/stderr after the direct child exits
+    t0 = time.time()
+    rc, out, err = run_cli(["run", "--shell", "cmd", "--timeout", "0.8", "--json", "cmd /c start /b ping -n 6 127.0.0.1"], timeout=15)
+    el = time.time() - t0
+    jd = {}
+    try:
+        jd = json.loads(out.decode("utf-8", "replace"))
+    except Exception:
+        pass
+    check("run timeout bounds inherited-pipe descendant", rc == 124 and el < 3.0 and jd.get("timed_out") is True, (rc, round(el, 2), out[:120]))
+
+    # ---------- grep: parallel prefix boundary + empty pattern ----------
+    # required-prefix regex prefilters scan large files in <=4 parallel chunks
+    bf = os.path.join(TMP, "grep-boundary.txt")
+    n = 8 * 1024 * 1024
+    buf = bytearray(b"A" * n)
+    for B in (n // 4, n // 3, n // 2, (2 * n) // 3, (3 * n) // 4):
+        start = B - 4  # "ZZZneeded" (9 bytes) straddles B
+        buf[start - 1] = 10
+        buf[start:start + 9] = b"ZZZneeded"
+        buf[start + 9] = ord("1")
+        buf[start + 10] = 10
+    open(bf, "wb").write(buf)
+    rc, out, err = run_cli(["grep", "ZZZneeded[0-9]+", bf], timeout=30)
+    hits = out.splitlines()
+    check("grep parallel boundary keeps straddling matches", rc == 0 and len(hits) == 5 and all(h.endswith(b":ZZZneeded1") for h in hits), (rc, len(hits), err[:120]))
+
+    ep = os.path.join(TMP, "empty-pat.txt")
+    open(ep, "wb").write(b"abc\n")
+    rc, out, err = run_cli(["grep", "", ep, "--ignore-case"], timeout=10)
+    check("grep empty pattern rejected cleanly", rc == 1 and b"empty pattern" in err, (rc, err[:100]))
+    m = Mcp()
+    m.init("2025-03-26")
+    text, is_err = m.tool("grep", {"pattern": "", "path": ep, "ignore_case": True}, timeout=5)
+    check("mcp grep empty pattern rejected", is_err and "empty pattern" in text, text[:120])
+    text, is_err = m.tool("ls", {"path": TMP}, timeout=5)
+    check("mcp server alive after empty-pattern grep", not is_err, text[:80])
+    m.close()
+
+    # ---------- query is truly read-only ----------
+    att = os.path.join(TMP, "attached.sqlite").replace("\\", "/")
+    rc, out, err = run_cli(["query", db, "ATTACH DATABASE '%s' AS x" % att])
+    check("query rejects ATTACH", rc != 0 and not os.path.exists(att), (rc, err[:120]))
+    vac = os.path.join(TMP, "vacuum-into.sqlite").replace("\\", "/")
+    rc, out, err = run_cli(["query", db, "VACUUM INTO '%s'" % vac])
+    check("query rejects VACUUM INTO", rc != 0 and not os.path.exists(vac), (rc, err[:120]))
+    rc, out, err = run_cli(["query", db, "SELECT count(*) AS n FROM entries", "--json"])
+    nsel = -1
+    try:
+        nsel = json.loads(out.decode("utf-8", "replace"))["items"][0]["n"]
+    except Exception:
+        pass
+    check("query SELECT still works", rc == 0 and nsel > 0, (rc, out[:120], err[:80]))
+
+    # ---------- system tools must not resolve from the CWD ----------
+    hd = os.path.join(TMP, "hijack")
+    os.makedirs(hd, exist_ok=True)
+    for nm in ("cmd.exe", "powershell.exe", "taskkill.exe", "explorer.exe"):
+        shutil.copyfile(EXE, os.path.join(hd, nm))
+    p = subprocess.run([EXE, "run", "--shell", "cmd", "echo", "HIJACK-CMD"], cwd=hd, capture_output=True, timeout=20)
+    check("run shell=cmd ignores planted cwd cmd.exe", p.returncode == 0 and b"HIJACK-CMD" in p.stdout, (p.returncode, p.stdout[:100], p.stderr[:100]))
+    p = subprocess.run([EXE, "run", "--shell", "ps", "Write-Output", "HIJACK-PS"], cwd=hd, capture_output=True, timeout=40)
+    check("run shell=ps ignores planted cwd powershell.exe", p.returncode == 0 and b"HIJACK-PS" in p.stdout, (p.returncode, p.stdout[:100], p.stderr[:100]))
+
+    # ---------- rm --trash keeps the recursive guard ----------
+    td = os.path.join(TMP, "trashdir")
+    os.makedirs(td, exist_ok=True)
+    open(os.path.join(td, "f.txt"), "w").write("x")
+    rc, out, err = run_cli(["rm", "--trash", td])
+    check("rm --trash refuses dir without -r", rc != 0 and b"use -r" in err and os.path.isdir(td), (rc, err[:120]))
+    shutil.rmtree(td, ignore_errors=True)
+
+    # ---------- restart: held-handle kill (creation-time checked) ----------
+    fake = os.path.join(TMP, "ffrtestproc.exe")
+    shutil.copyfile(r"C:\Windows\System32\ping.exe", fake)
+    rp = subprocess.Popen([fake, "-n", "30", "127.0.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.5)
+    rc, out, err = run_cli(["restart", "ffrtestproc", "--no-relaunch", "--json"])
+    rj = {}
+    try:
+        rj = json.loads(out.decode("utf-8", "replace"))
+    except Exception:
+        pass
+    time.sleep(0.2)
+    dead = rp.poll() is not None
+    if not dead:
+        rp.kill()
+    check("restart kills by held handle (json)", rc == 0 and dead and rj.get("kill", [{}])[0].get("ok") is True, (rc, out[:160], err[:100]))
+
     # ---------- FFI smoke ----------
     rc, out, err = run_cli(["sysinfo", "--json"])
     check("ffi sysinfo", rc == 0 and b'"host"' in out, rc)

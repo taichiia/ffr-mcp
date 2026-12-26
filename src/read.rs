@@ -30,7 +30,10 @@ fn split_lines_ref(text: &str) -> Vec<&str> {
 }
 
 fn split_lines_text(text: &str) -> Vec<String> {
-    split_lines_ref(text).into_iter().map(|s| s.to_string()).collect()
+    split_lines_ref(text)
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 pub fn cmd_read(a: &Args, cx: &mut Ctx) -> CmdResult {
@@ -97,7 +100,10 @@ pub fn cmd_read(a: &Args, cx: &mut Ctx) -> CmdResult {
     #[cfg(unix)]
     if fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false) {
         // Python open(dir) raises IsADirectoryError (EISDIR == 21 on Linux/macOS)
-        return Err(format!("ff read: {}", py_oserr(&std::io::Error::from_raw_os_error(21), &path)));
+        return Err(format!(
+            "ff read: {}",
+            py_oserr(&std::io::Error::from_raw_os_error(21), &path)
+        ));
     }
 
     let f = match fs::File::open(p) {

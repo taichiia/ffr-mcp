@@ -21,7 +21,9 @@ mod imp {
 
     use serde_json::Value;
 
-    use crate::util::{emit_rows, jnum_i, now_f, obj, parse_since, tstr, vs_owned, Args, CmdResult, Ctx};
+    use crate::util::{
+        emit_rows, jnum_i, now_f, obj, parse_since, tstr, vs_owned, Args, CmdResult, Ctx,
+    };
 
     #[allow(non_snake_case)]
     mod w {
@@ -60,7 +62,10 @@ mod imp {
 
     fn wide(s: &str) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
-        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn rd_u16(b: &[u8], o: usize) -> u16 {
@@ -70,7 +75,16 @@ mod imp {
         u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
     }
     fn rd_u64(b: &[u8], o: usize) -> u64 {
-        u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+        u64::from_le_bytes([
+            b[o],
+            b[o + 1],
+            b[o + 2],
+            b[o + 3],
+            b[o + 4],
+            b[o + 5],
+            b[o + 6],
+            b[o + 7],
+        ])
     }
 
     struct UsnRec {
@@ -105,7 +119,11 @@ mod imp {
     ];
 
     fn reason_str(mask: u32) -> String {
-        let names: Vec<&str> = REASON_BITS.iter().filter(|(b, _)| *b != 0 && (mask & *b) != 0).map(|(_, n)| *n).collect();
+        let names: Vec<&str> = REASON_BITS
+            .iter()
+            .filter(|(b, _)| *b != 0 && (mask & *b) != 0)
+            .map(|(_, n)| *n)
+            .collect();
         if names.is_empty() {
             format!("0x{:x}", mask)
         } else {
@@ -174,12 +192,24 @@ mod imp {
         let drive_raw = a.opt_str("drive").unwrap_or_else(|| "C".to_string());
         let trimmed = drive_raw.trim_end_matches(|c| c == ':' || c == '\\' || c == '/');
         let drive: String = trimmed.to_uppercase().chars().take(1).collect();
-        let drive = if drive.is_empty() { "C".to_string() } else { drive };
+        let drive = if drive.is_empty() {
+            "C".to_string()
+        } else {
+            drive
+        };
         let vol = format!("\\\\.\\{}:", drive);
 
         let wvol = wide(&vol);
         let h = unsafe {
-            w::CreateFileW(wvol.as_ptr(), 0x80000000, 0x7, std::ptr::null_mut(), 3, 0, std::ptr::null_mut())
+            w::CreateFileW(
+                wvol.as_ptr(),
+                0x80000000,
+                0x7,
+                std::ptr::null_mut(),
+                3,
+                0,
+                std::ptr::null_mut(),
+            )
         };
         if h.is_null() || h == (-1isize as w::HANDLE) {
             let err = unsafe { w::GetLastError() };
@@ -297,7 +327,11 @@ mod imp {
                 };
                 if ok == 0 {
                     let err = unsafe { w::GetLastError() };
-                    let _ = writeln!(cx.err, "ff usn: enum MFT failed (WinError {}); use --no-paths", err);
+                    let _ = writeln!(
+                        cx.err,
+                        "ff usn: enum MFT failed (WinError {}); use --no-paths",
+                        err
+                    );
                     ok_all = false;
                     break;
                 }
@@ -355,7 +389,11 @@ mod imp {
             .iter()
             .map(|r| {
                 let epoch = (r.ts as f64) / 10_000_000.0 - 11644473600.0;
-                let p = if mapping.is_some() { resolve(r.frn).unwrap_or_default() } else { String::new() };
+                let p = if mapping.is_some() {
+                    resolve(r.frn).unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 obj(vec![
                     ("time", vs_owned(tstr(epoch as i64))),
                     ("path", vs_owned(p)),
@@ -366,7 +404,10 @@ mod imp {
             })
             .collect();
         rows.sort_by(|x, y| {
-            x.get("time").and_then(|v| v.as_str()).unwrap_or("").cmp(y.get("time").and_then(|v| v.as_str()).unwrap_or(""))
+            x.get("time")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .cmp(y.get("time").and_then(|v| v.as_str()).unwrap_or(""))
         });
         let top = a.int_nz("top", 500);
         let truncated = top > 0 && (records.len() as i64) > top;
@@ -384,19 +425,26 @@ mod imp {
             ("truncated", Value::Bool(truncated)),
             ("with_paths", Value::Bool(mapping.is_some())),
         ]);
-        emit_rows(cx.out, a, &rows, Some(&summary), &["time", "path", "reason"], &mut |w, rows, _| {
-            for r in rows {
-                let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let _ = writeln!(
-                    w,
-                    "{}\t{}\t{}",
-                    r.get("time").and_then(|v| v.as_str()).unwrap_or(""),
-                    r.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
-                    if path.is_empty() { name } else { path }
-                );
-            }
-        });
+        emit_rows(
+            cx.out,
+            a,
+            &rows,
+            Some(&summary),
+            &["time", "path", "reason"],
+            &mut |w, rows, _| {
+                for r in rows {
+                    let path = r.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let _ = writeln!(
+                        w,
+                        "{}\t{}\t{}",
+                        r.get("time").and_then(|v| v.as_str()).unwrap_or(""),
+                        r.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+                        if path.is_empty() { name } else { path }
+                    );
+                }
+            },
+        );
         Ok(0)
     }
 }

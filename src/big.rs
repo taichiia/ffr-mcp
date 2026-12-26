@@ -25,7 +25,10 @@ pub struct BigItem {
 }
 impl Ord for BigItem {
     fn cmp(&self, o: &Self) -> Ordering {
-        self.sz.cmp(&o.sz).then(self.mt.cmp(&o.mt)).then(self.path.cmp(&o.path))
+        self.sz
+            .cmp(&o.sz)
+            .then(self.mt.cmp(&o.mt))
+            .then(self.path.cmp(&o.path))
     }
 }
 impl PartialOrd for BigItem {
@@ -42,9 +45,12 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
     let top = a.int_nz("top", 30);
     let topn = top.max(0) as usize;
     let budget = crate::util::budget_arg(a)?;
-    let use_state =
-        budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
-    let sp: Option<String> = if use_state { Some(resolve_state(a, "big", &root)) } else { None };
+    let use_state = budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
+    let sp: Option<String> = if use_state {
+        Some(resolve_state(a, "big", &root))
+    } else {
+        None
+    };
     let mut st0 = match &sp {
         Some(p) => load_state(p, "big", &root),
         None => None,
@@ -71,7 +77,11 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
                         if let (Some(sz), Some(mt), Some(p)) =
                             (t[0].as_u64(), t[1].as_f64(), t[2].as_str())
                         {
-                            heap.push(Reverse(BigItem { sz, mt: (mt * 1e9) as i64, path: p.to_string() }));
+                            heap.push(Reverse(BigItem {
+                                sz,
+                                mt: (mt * 1e9) as i64,
+                                path: p.to_string(),
+                            }));
                         }
                     }
                 }
@@ -79,15 +89,24 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
         }
         errors = st.get("errors").and_then(|v| v.as_i64()).unwrap_or(0);
         scanned = st.get("scanned").and_then(|v| v.as_u64()).unwrap_or(0);
-        started = st.get("started").and_then(|v| v.as_f64()).unwrap_or(started);
+        started = st
+            .get("started")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(started);
         elapsed0 = st.get("elapsed").and_then(|v| v.as_f64()).unwrap_or(0.0);
         now0 = st.get("now0").and_then(|v| v.as_f64()).unwrap_or(now0);
         if let Some(arr) = st.get("pending").and_then(|v| v.as_array()) {
-            pending = Some(arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+            pending = Some(
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect(),
+            );
         }
     }
 
-    let cut_ns: Option<i64> = a.float_nz("hours").map(|h| ((now0 - h * 3600.0) * 1e9) as i64);
+    let cut_ns: Option<i64> = a
+        .float_nz("hours")
+        .map(|h| ((now0 - h * 3600.0) * 1e9) as i64);
     let t0 = Instant::now();
     let mut q = DirQueue::new(&root, pending, budget);
     while let Some(d) = q.next() {
@@ -122,11 +141,19 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
                     }
                     let sz = md.len();
                     if heap.len() < topn {
-                        heap.push(Reverse(BigItem { sz, mt, path: e.path().to_string_lossy().into_owned() }));
+                        heap.push(Reverse(BigItem {
+                            sz,
+                            mt,
+                            path: e.path().to_string_lossy().into_owned(),
+                        }));
                     } else if let Some(Reverse(ti)) = heap.peek() {
                         if sz > ti.sz {
                             heap.pop();
-                            heap.push(Reverse(BigItem { sz, mt, path: e.path().to_string_lossy().into_owned() }));
+                            heap.push(Reverse(BigItem {
+                                sz,
+                                mt,
+                                path: e.path().to_string_lossy().into_owned(),
+                            }));
                         }
                     }
                 }
@@ -153,7 +180,10 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
                 ("cmd", vs_owned("big".to_string())),
                 ("root", vs_owned(root.clone())),
                 ("top", jnum_i(top)),
-                ("pending", Value::Array(q.pending().into_iter().map(Value::String).collect())),
+                (
+                    "pending",
+                    Value::Array(q.pending().into_iter().map(Value::String).collect()),
+                ),
                 ("heap", Value::Array(hl)),
                 ("errors", jnum_i(errors)),
                 ("scanned", jnum_u(scanned)),
@@ -168,15 +198,29 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
 
     let mut items: Vec<BigItem> = heap.into_iter().map(|Reverse(it)| it).collect();
-    items.sort_by(|x, y| y.sz.cmp(&x.sz).then(y.mt.cmp(&x.mt)).then(y.path.cmp(&x.path)));
-    let rows: Vec<Value> = items.iter().map(|it| file_row(&it.path, it.sz, it.mt / 1_000_000_000)).collect();
+    items.sort_by(|x, y| {
+        y.sz.cmp(&x.sz)
+            .then(y.mt.cmp(&x.mt))
+            .then(y.path.cmp(&x.path))
+    });
+    let rows: Vec<Value> = items
+        .iter()
+        .map(|it| file_row(&it.path, it.sz, it.mt / 1_000_000_000))
+        .collect();
 
     let mut sm = serde_json::Map::new();
     sm.insert("path".into(), vs_owned(root.clone()));
     sm.insert("scanned_files".into(), jnum_u(scanned));
     sm.insert("errors".into(), jnum_i(errors));
     sm.insert("elapsed_s".into(), jnum_f(round2(elapsed)));
-    sm.insert("status".into(), vs_owned(if paused { "paused".to_string() } else { "complete".to_string() }));
+    sm.insert(
+        "status".into(),
+        vs_owned(if paused {
+            "paused".to_string()
+        } else {
+            "complete".to_string()
+        }),
+    );
     if paused {
         sm.insert("pending_dirs".into(), jnum_u(q.pending().len() as u64));
         if let Some(p) = &sp {
@@ -191,8 +235,13 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
         );
     }
     let summary = Value::Object(sm);
-    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "size", "time"], &mut |w, rows, s| {
-        render_file_rows(w, rows, s)
-    });
+    emit_rows(
+        cx.out,
+        a,
+        &rows,
+        Some(&summary),
+        &["path", "size", "time"],
+        &mut |w, rows, s| render_file_rows(w, rows, s),
+    );
     Ok(0)
 }

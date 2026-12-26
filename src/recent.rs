@@ -13,8 +13,8 @@ use crate::fsops::{
 };
 use crate::index::db_recent;
 use crate::util::{
-    emit_rows, file_row, jnum_f, jnum_i, jnum_u, now_f, obj, parse_since, render_file_rows,
-    round2, vs_owned, Args, CmdResult, Ctx,
+    emit_rows, file_row, jnum_f, jnum_i, jnum_u, now_f, obj, parse_since, render_file_rows, round2,
+    vs_owned, Args, CmdResult, Ctx,
 };
 
 #[derive(PartialEq, Eq)]
@@ -25,7 +25,10 @@ pub struct RecentItem {
 }
 impl Ord for RecentItem {
     fn cmp(&self, o: &Self) -> Ordering {
-        self.mt.cmp(&o.mt).then(self.sz.cmp(&o.sz)).then(self.path.cmp(&o.path))
+        self.mt
+            .cmp(&o.mt)
+            .then(self.sz.cmp(&o.sz))
+            .then(self.path.cmp(&o.path))
     }
 }
 impl PartialOrd for RecentItem {
@@ -45,17 +48,32 @@ pub fn cmd_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
     let hours = a.opt_f("hours").unwrap_or(24.0);
     let min_size = a.opt_f("min_size").unwrap_or(0.0);
     let budget = crate::util::budget_arg(a)?;
-    let use_state =
-        budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
-    let sp: Option<String> = if use_state { Some(resolve_state(a, "recent", &root)) } else { None };
+    let use_state = budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
+    let sp: Option<String> = if use_state {
+        Some(resolve_state(a, "recent", &root))
+    } else {
+        None
+    };
     let mut st0 = match &sp {
         Some(p) => load_state(p, "recent", &root),
         None => None,
     };
 
     let sig = obj(vec![
-        ("since", match &since { Some(s) => vs_owned(s.clone()), None => Value::Null }),
-        ("hours", match &since { Some(_) => Value::Null, None => jnum_f(hours) }),
+        (
+            "since",
+            match &since {
+                Some(s) => vs_owned(s.clone()),
+                None => Value::Null,
+            },
+        ),
+        (
+            "hours",
+            match &since {
+                Some(_) => Value::Null,
+                None => jnum_f(hours),
+            },
+        ),
         ("min_size", jnum_f(min_size)),
         ("top", jnum_i(top)),
     ]);
@@ -94,12 +112,19 @@ pub fn cmd_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
         }
         errors = st.get("errors").and_then(|v| v.as_i64()).unwrap_or(0);
         scanned = st.get("scanned").and_then(|v| v.as_u64()).unwrap_or(0);
-        started = st.get("started").and_then(|v| v.as_f64()).unwrap_or(started);
+        started = st
+            .get("started")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(started);
         elapsed0 = st.get("elapsed").and_then(|v| v.as_f64()).unwrap_or(0.0);
         now0 = st.get("now0").and_then(|v| v.as_f64()).unwrap_or(now0);
         cutoff = st.get("cutoff").and_then(|v| v.as_f64()).unwrap_or(0.0);
         if let Some(arr) = st.get("pending").and_then(|v| v.as_array()) {
-            pending = Some(arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+            pending = Some(
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect(),
+            );
         }
     } else {
         cutoff = match &since {
@@ -145,11 +170,19 @@ pub fn cmd_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
                     }
                     let sz = md.len();
                     if heap.len() < topn {
-                        heap.push(Reverse(RecentItem { mt, sz, path: e.path().to_string_lossy().into_owned() }));
+                        heap.push(Reverse(RecentItem {
+                            mt,
+                            sz,
+                            path: e.path().to_string_lossy().into_owned(),
+                        }));
                     } else if let Some(Reverse(ti)) = heap.peek() {
                         if mt > ti.mt {
                             heap.pop();
-                            heap.push(Reverse(RecentItem { mt, sz, path: e.path().to_string_lossy().into_owned() }));
+                            heap.push(Reverse(RecentItem {
+                                mt,
+                                sz,
+                                path: e.path().to_string_lossy().into_owned(),
+                            }));
                         }
                     }
                 }
@@ -177,7 +210,10 @@ pub fn cmd_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
                 ("root", vs_owned(root.clone())),
                 ("sig", sig.clone()),
                 ("cutoff", jnum_f(cutoff)),
-                ("pending", Value::Array(q.pending().into_iter().map(Value::String).collect())),
+                (
+                    "pending",
+                    Value::Array(q.pending().into_iter().map(Value::String).collect()),
+                ),
                 ("heap", Value::Array(hl)),
                 ("errors", jnum_i(errors)),
                 ("scanned", jnum_u(scanned)),
@@ -192,15 +228,29 @@ pub fn cmd_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
 
     let mut items: Vec<RecentItem> = heap.into_iter().map(|Reverse(it)| it).collect();
-    items.sort_by(|x, y| y.mt.cmp(&x.mt).then(y.sz.cmp(&x.sz)).then(y.path.cmp(&x.path)));
-    let rows: Vec<Value> = items.iter().map(|it| file_row(&it.path, it.sz, it.mt / 1_000_000_000)).collect();
+    items.sort_by(|x, y| {
+        y.mt.cmp(&x.mt)
+            .then(y.sz.cmp(&x.sz))
+            .then(y.path.cmp(&x.path))
+    });
+    let rows: Vec<Value> = items
+        .iter()
+        .map(|it| file_row(&it.path, it.sz, it.mt / 1_000_000_000))
+        .collect();
 
     let mut sm = serde_json::Map::new();
     sm.insert("path".into(), vs_owned(root.clone()));
     sm.insert("scanned_files".into(), jnum_u(scanned));
     sm.insert("errors".into(), jnum_i(errors));
     sm.insert("elapsed_s".into(), jnum_f(round2(elapsed)));
-    sm.insert("status".into(), vs_owned(if paused { "paused".to_string() } else { "complete".to_string() }));
+    sm.insert(
+        "status".into(),
+        vs_owned(if paused {
+            "paused".to_string()
+        } else {
+            "complete".to_string()
+        }),
+    );
     if paused {
         sm.insert("pending_dirs".into(), jnum_u(q.pending().len() as u64));
         if let Some(p) = &sp {
@@ -215,8 +265,13 @@ pub fn cmd_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
         );
     }
     let summary = Value::Object(sm);
-    emit_rows(cx.out, a, &rows, Some(&summary), &["path", "size", "time"], &mut |w, rows, s| {
-        render_file_rows(w, rows, s)
-    });
+    emit_rows(
+        cx.out,
+        a,
+        &rows,
+        Some(&summary),
+        &["path", "size", "time"],
+        &mut |w, rows, s| render_file_rows(w, rows, s),
+    );
     Ok(if rows.is_empty() { 3 } else { 0 })
 }

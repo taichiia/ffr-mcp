@@ -39,7 +39,13 @@ fn bin_snippet(data: &[u8], m: usize) -> String {
     let b = std::cmp::min(data.len(), m + 80);
     data[a..b]
         .iter()
-        .map(|&c| if (32..127).contains(&c) { c as char } else { '.' })
+        .map(|&c| {
+            if (32..127).contains(&c) {
+                c as char
+            } else {
+                '.'
+            }
+        })
         .collect()
 }
 
@@ -54,12 +60,21 @@ struct GrepState {
     stop: bool,
 }
 
-fn add_row(st: &mut GrepState, path: &str, data: &[u8], ls: usize, le_incl: usize, line: usize, binary: bool) {
+fn add_row(
+    st: &mut GrepState,
+    path: &str,
+    data: &[u8],
+    ls: usize,
+    le_incl: usize,
+    line: usize,
+    binary: bool,
+) {
     let mut end = le_incl;
     while end > ls && data[end - 1] == b'\r' {
         end -= 1;
     }
-    st.rows.push((path.to_string(), line, text_of(&data[ls..end], binary)));
+    st.rows
+        .push((path.to_string(), line, text_of(&data[ls..end], binary)));
     if st.max > 0 && st.rows.len() >= st.max {
         st.stop = true;
     }
@@ -74,7 +89,11 @@ fn grep_scan_literal(
     path: &str,
     st: &mut GrepState,
 ) {
-    let hay: Cow<[u8]> = if ic { Cow::Owned(data.to_ascii_lowercase()) } else { Cow::Borrowed(data) };
+    let hay: Cow<[u8]> = if ic {
+        Cow::Owned(data.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(data)
+    };
     let n = data.len();
     if binary {
         // binary mode: report byte offset + printable snippet for every match
@@ -113,8 +132,12 @@ fn grep_scan_literal(
             break;
         }
         ln += memchr::memchr_iter(b'\n', &data[nlpos..m]).count();
-        let ls = memchr::memrchr(b'\n', &data[..m]).map(|x| x + 1).unwrap_or(0);
-        let le = memchr::memchr(b'\n', &data[m..]).map(|x| m + x).unwrap_or(n);
+        let ls = memchr::memrchr(b'\n', &data[..m])
+            .map(|x| x + 1)
+            .unwrap_or(0);
+        let le = memchr::memchr(b'\n', &data[m..])
+            .map(|x| m + x)
+            .unwrap_or(n);
         add_row(st, path, data, ls, le, ln, binary);
         if st.files_only || le >= n {
             break;
@@ -216,18 +239,25 @@ fn regex_ascii_prefix_variants(pattern: &str, ic: bool) -> Option<Vec<Vec<u8>>> 
     Some(out)
 }
 
-fn build_regex_prefilter(pattern: &str, ic: bool) -> Option<aho_corasick::AhoCorasick> {
+struct Prefilter {
+    ac: aho_corasick::AhoCorasick,
+    max_len: usize,
+}
+
+fn build_regex_prefilter(pattern: &str, ic: bool) -> Option<Prefilter> {
     let vars = regex_ascii_prefix_variants(pattern, ic)?;
-    aho_corasick::AhoCorasickBuilder::new()
+    let ac = aho_corasick::AhoCorasickBuilder::new()
         .match_kind(aho_corasick::MatchKind::LeftmostFirst)
         .build(&vars)
-        .ok()
+        .ok()?;
+    let max_len = vars.iter().map(|v| v.len()).max().unwrap_or(0);
+    Some(Prefilter { ac, max_len })
 }
 
 fn grep_scan_regex(
     data: &[u8],
     re: &regex::bytes::Regex,
-    pf: Option<&aho_corasick::AhoCorasick>,
+    pf: Option<&Prefilter>,
     binary: bool,
     path: &str,
     st: &mut GrepState,
@@ -238,8 +268,8 @@ fn grep_scan_regex(
         let mut pos = 0usize;
         while pos < n && !st.stop {
             let found = match pf {
-                Some(ac) => {
-                    let c = match ac.find(&data[pos..]) {
+                Some(pf) => {
+                    let c = match pf.ac.find(&data[pos..]) {
                         Some(m) => pos + m.start(),
                         None => break,
                     };
@@ -273,8 +303,8 @@ fn grep_scan_regex(
     let mut ln = 1usize;
     while pos <= n && !st.stop {
         let ms = match pf {
-            Some(ac) => {
-                let c = match ac.find(&data[pos..]) {
+            Some(pf) => {
+                let c = match pf.ac.find(&data[pos..]) {
                     Some(m) => pos + m.start(),
                     None => break,
                 };
@@ -292,8 +322,12 @@ fn grep_scan_regex(
             break;
         }
         ln += memchr::memchr_iter(b'\n', &data[nlpos..ms]).count();
-        let ls = memchr::memrchr(b'\n', &data[..ms]).map(|x| x + 1).unwrap_or(0);
-        let le = memchr::memchr(b'\n', &data[ms..]).map(|x| ms + x).unwrap_or(n);
+        let ls = memchr::memrchr(b'\n', &data[..ms])
+            .map(|x| x + 1)
+            .unwrap_or(0);
+        let le = memchr::memchr(b'\n', &data[ms..])
+            .map(|x| ms + x)
+            .unwrap_or(n);
         add_row(st, path, data, ls, le, ln, binary);
         if st.files_only || le >= n {
             break;
@@ -311,7 +345,7 @@ fn grep_scan_regex(
 fn grep_scan_regex_parallel(
     data: &[u8],
     re: &regex::bytes::Regex,
-    ac: &aho_corasick::AhoCorasick,
+    pf: &Prefilter,
     binary: bool,
     path: &str,
     st: &mut GrepState,
@@ -320,11 +354,18 @@ fn grep_scan_regex_parallel(
     if binary || st.files_only || st.max > 0 || n < 4 * 1024 * 1024 {
         return false;
     }
-    let nthr = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1).min(4);
+    let nthr = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1)
+        .min(4);
     if nthr < 2 {
         return false;
     }
-    let chunk = (n + nthr - 1) / nthr;
+    let chunk = n.div_ceil(nthr);
+    // A required-prefix candidate may straddle a chunk boundary. Each worker
+    // therefore also reads up to max_prefix_len-1 bytes past its own end, so a
+    // candidate starting just before the boundary is still seen whole.
+    let overlap = pf.max_len.saturating_sub(1);
     let mut parts: Vec<Vec<usize>> = Vec::new();
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -334,21 +375,25 @@ fn grep_scan_regex_parallel(
                 break;
             }
             let e0 = (s0 + chunk).min(n);
+            let scan_end = (e0 + overlap).min(n);
             handles.push(scope.spawn(move || {
                 let mut out: Vec<usize> = Vec::new();
                 let mut pos = s0;
                 while pos < e0 {
-                    let rel = match ac.find(&data[pos..e0]) {
+                    let rel = match pf.ac.find(&data[pos..scan_end]) {
                         Some(m) => m.start(),
                         None => break,
                     };
                     let c = pos + rel;
+                    if c >= e0 {
+                        break; // candidate starts in the next chunk's region
+                    }
                     let ms = match re.find_at(data, c) {
                         Some(m) => m.start(),
                         None => break,
                     };
                     if ms >= e0 {
-                        break;
+                        break; // match starts in the next chunk; that worker reports it
                     }
                     out.push(ms);
                     pos = c + 1;
@@ -370,8 +415,12 @@ fn grep_scan_regex_parallel(
             continue;
         }
         ln += memchr::memchr_iter(b'\n', &data[nlpos..ms]).count();
-        let ls = memchr::memrchr(b'\n', &data[..ms]).map(|x| x + 1).unwrap_or(0);
-        let le = memchr::memchr(b'\n', &data[ms..]).map(|x| ms + x).unwrap_or(n);
+        let ls = memchr::memrchr(b'\n', &data[..ms])
+            .map(|x| x + 1)
+            .unwrap_or(0);
+        let le = memchr::memchr(b'\n', &data[ms..])
+            .map(|x| ms + x)
+            .unwrap_or(n);
         add_row(st, path, data, ls, le, ln, binary);
         if le >= n {
             break;
@@ -386,7 +435,7 @@ fn grep_scan_regex_parallel(
 fn grep_one_file(
     p: &Path,
     re: Option<&regex::bytes::Regex>,
-    pf: Option<&aho_corasick::AhoCorasick>,
+    pf: Option<&Prefilter>,
     needle: &Option<Vec<u8>>,
     ic: bool,
     scratch: &mut Vec<u8>,
@@ -463,7 +512,13 @@ fn grep_one_file(
                             let b = std::cmp::min(data.len(), m + 80);
                             let snip: String = data[a..b]
                                 .iter()
-                                .map(|&c| if (32..127).contains(&c) { c as char } else { '.' })
+                                .map(|&c| {
+                                    if (32..127).contains(&c) {
+                                        c as char
+                                    } else {
+                                        '.'
+                                    }
+                                })
                                 .collect();
                             st.rows.push((path_s.clone(), off, snip));
                             last_end = (base + m + nd.len()) as i64;
@@ -474,7 +529,7 @@ fn grep_one_file(
                                 hit_files_only = true;
                                 break;
                             }
-                            pos = m + nd.len();
+                            pos = m + std::cmp::max(1, nd.len());
                         } else {
                             pos = m + 1;
                         }
@@ -515,7 +570,10 @@ fn grep_one_file(
                     let mut pos = 0usize;
                     let mut hit_files_only = false;
                     while pos <= data.len() && !st.stop {
-                        let mm = match re.expect("regex compiled for non-literal patterns").find(&data[pos..]) {
+                        let mm = match re
+                            .expect("regex compiled for non-literal patterns")
+                            .find(&data[pos..])
+                        {
                             Some(m) => m,
                             None => break,
                         };
@@ -526,7 +584,13 @@ fn grep_one_file(
                             let b = std::cmp::min(data.len(), m + 80);
                             let snip: String = data[a..b]
                                 .iter()
-                                .map(|&c| if (32..127).contains(&c) { c as char } else { '.' })
+                                .map(|&c| {
+                                    if (32..127).contains(&c) {
+                                        c as char
+                                    } else {
+                                        '.'
+                                    }
+                                })
                                 .collect();
                             st.rows.push((path_s.clone(), off, snip));
                             last_end = (base + mm.end()) as i64;
@@ -565,12 +629,17 @@ fn grep_one_file(
                 lineno += 1;
                 let hit = if let Some(nd) = needle {
                     if ic {
-                        raw.to_ascii_lowercase().windows(nd.len()).any(|w| w == nd.as_slice())
+                        nd.is_empty()
+                            || raw
+                                .to_ascii_lowercase()
+                                .windows(nd.len())
+                                .any(|w| w == nd.as_slice())
                     } else {
                         memchr::memmem::find(&raw, nd).is_some()
                     }
                 } else {
-                    re.expect("regex compiled for non-literal patterns").is_match(&raw)
+                    re.expect("regex compiled for non-literal patterns")
+                        .is_match(&raw)
                 };
                 if hit {
                     let mut end = raw.len();
@@ -603,7 +672,7 @@ fn grep_one_file(
             } else {
                 let re = re.expect("regex compiled for non-literal patterns");
                 let done = match pf {
-                    Some(ac) => grep_scan_regex_parallel(data, re, ac, st.binary, &path_s, st),
+                    Some(pf) => grep_scan_regex_parallel(data, re, pf, st.binary, &path_s, st),
                     None => false,
                 };
                 if !done {
@@ -652,6 +721,11 @@ fn grep_one_file(
 
 pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
     let pattern = a.str("pattern");
+    if pattern.is_empty() {
+        return Err(
+            "ff grep: empty pattern is not supported (use .* to match every line)".to_string(),
+        );
+    }
     let paths = a.list("paths");
     if paths.is_empty() {
         // argparse would have caught this; keep a defensive message
@@ -687,20 +761,22 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
     let re: Option<regex::bytes::Regex> = if use_literal {
         None
     } else {
-        Some(match regex::bytes::RegexBuilder::new(&pattern)
-            .case_insensitive(ignore_case)
-            .multi_line(true)
-            .build()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return Err(format!("ff grep: bad pattern: {}", e));
-            }
-        })
+        Some(
+            match regex::bytes::RegexBuilder::new(&pattern)
+                .case_insensitive(ignore_case)
+                .multi_line(true)
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(format!("ff grep: bad pattern: {}", e));
+                }
+            },
+        )
     };
     // Fast prefilter for regexes with a required ASCII literal prefix
     // (e.g. -i 'needle_[a-z]+' -> LeftmostFirst Aho-Corasick over the case variants).
-    let pref: Option<aho_corasick::AhoCorasick> = if use_literal {
+    let pref: Option<Prefilter> = if use_literal {
         None
     } else {
         build_regex_prefilter(&pattern, ignore_case)
@@ -723,7 +799,15 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
     'outer: for root in &paths {
         let is_file = fs::metadata(root).map(|m| m.is_file()).unwrap_or(false);
         if is_file {
-            grep_one_file(Path::new(root), re.as_ref(), pref.as_ref(), &needle, ignore_case, &mut scratch, &mut st);
+            grep_one_file(
+                Path::new(root),
+                re.as_ref(),
+                pref.as_ref(),
+                &needle,
+                ignore_case,
+                &mut scratch,
+                &mut st,
+            );
             if st.stop {
                 break 'outer;
             }
@@ -732,7 +816,15 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
             let abs_root = py_abspath(root);
             let files: Vec<PathBuf> = walk_files(&abs_root);
             for fp in &files {
-                grep_one_file(fp, re.as_ref(), pref.as_ref(), &needle, ignore_case, &mut scratch, &mut st);
+                grep_one_file(
+                    fp,
+                    re.as_ref(),
+                    pref.as_ref(),
+                    &needle,
+                    ignore_case,
+                    &mut scratch,
+                    &mut st,
+                );
                 if st.stop {
                     break 'outer;
                 }

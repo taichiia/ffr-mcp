@@ -45,7 +45,10 @@ struct HrItem {
 }
 impl Ord for HrItem {
     fn cmp(&self, o: &Self) -> Ordering {
-        self.mt.cmp(&o.mt).then(self.sz.cmp(&o.sz)).then(self.path.cmp(&o.path))
+        self.mt
+            .cmp(&o.mt)
+            .then(self.sz.cmp(&o.sz))
+            .then(self.path.cmp(&o.path))
     }
 }
 impl PartialOrd for HrItem {
@@ -76,9 +79,12 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
     let depth = a.opt_i("depth").unwrap_or(1);
     let hours = a.opt_f("hours").unwrap_or(24.0);
     let budget = crate::util::budget_arg(a)?;
-    let use_state =
-        budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
-    let sp: Option<String> = if use_state { Some(resolve_state(a, "report", &root)) } else { None };
+    let use_state = budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
+    let sp: Option<String> = if use_state {
+        Some(resolve_state(a, "report", &root))
+    } else {
+        None
+    };
     let mut st0 = match &sp {
         Some(p) => load_state(p, "report", &root),
         None => None,
@@ -116,7 +122,10 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
                 if let Some(t) = x.as_array() {
                     if t.len() >= 2 {
                         if let (Some(sz), Some(p)) = (t[0].as_u64(), t[1].as_str()) {
-                            hf.push(Reverse(HfItem { sz, path: p.to_string() }));
+                            hf.push(Reverse(HfItem {
+                                sz,
+                                path: p.to_string(),
+                            }));
                         }
                     }
                 }
@@ -152,7 +161,10 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
         recent_n = st.get("recent_n").and_then(|v| v.as_u64()).unwrap_or(0);
         recent_bytes = st.get("recent_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
         errors = st.get("errors").and_then(|v| v.as_i64()).unwrap_or(0);
-        started = st.get("started").and_then(|v| v.as_f64()).unwrap_or(started);
+        started = st
+            .get("started")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(started);
         elapsed0 = st.get("elapsed").and_then(|v| v.as_f64()).unwrap_or(0.0);
         now0 = st.get("now0").and_then(|v| v.as_f64()).unwrap_or(now0);
     }
@@ -194,11 +206,17 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
                     lb += sz;
                     lf += 1;
                     if hf.len() < topn {
-                        hf.push(Reverse(HfItem { sz, path: path.clone() }));
+                        hf.push(Reverse(HfItem {
+                            sz,
+                            path: path.clone(),
+                        }));
                     } else if let Some(Reverse(top_item)) = hf.peek() {
                         if sz > top_item.sz {
                             hf.pop();
-                            hf.push(Reverse(HfItem { sz, path: path.clone() }));
+                            hf.push(Reverse(HfItem {
+                                sz,
+                                path: path.clone(),
+                            }));
                         }
                     }
                     if mt >= cut_ns {
@@ -206,7 +224,11 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
                         recent_bytes += sz;
                     }
                     if hr.len() < topn {
-                        hr.push(Reverse(HrItem { mt, sz, path: path.clone() }));
+                        hr.push(Reverse(HrItem {
+                            mt,
+                            sz,
+                            path: path.clone(),
+                        }));
                     } else if let Some(Reverse(top_item)) = hr.peek() {
                         if mt > top_item.mt {
                             hr.pop();
@@ -254,7 +276,10 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
                 ("top", jnum_i(top)),
                 ("depth", jnum_i(depth)),
                 ("hours", jnum_f(hours)),
-                ("pending", Value::Array(q.pending().into_iter().map(Value::String).collect())),
+                (
+                    "pending",
+                    Value::Array(q.pending().into_iter().map(Value::String).collect()),
+                ),
                 ("local", Value::Object(lm)),
                 ("top_files", Value::Array(hfl)),
                 ("top_recent", Value::Array(hrl)),
@@ -306,7 +331,9 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
     let mut hrv: Vec<HrItem> = hr.into_iter().map(|Reverse(it)| it).collect();
     hrv.sort_by(|x, y| {
-        y.mt.cmp(&x.mt).then(y.sz.cmp(&x.sz)).then(y.path.cmp(&x.path))
+        y.mt.cmp(&x.mt)
+            .then(y.sz.cmp(&x.sz))
+            .then(y.path.cmp(&x.path))
     });
     let rec_rows: Vec<Value> = hrv
         .iter()
@@ -332,7 +359,14 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut doc = serde_json::Map::new();
     doc.insert("items".into(), Value::Array(tf_rows.clone()));
     doc.insert("root".into(), vs_owned(root.clone()));
-    doc.insert("status".into(), vs_owned(if paused { "paused".to_string() } else { "complete".to_string() }));
+    doc.insert(
+        "status".into(),
+        vs_owned(if paused {
+            "paused".to_string()
+        } else {
+            "complete".to_string()
+        }),
+    );
     doc.insert("bytes".into(), jnum_u(rb));
     doc.insert("files".into(), jnum_u(rf));
     doc.insert("dirs_scanned".into(), jnum_u(q.done));
@@ -413,8 +447,18 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
                     r.get("path").and_then(|v| v.as_str()).unwrap_or("")
                 );
             }
-            let _ = writeln!(w, "recent\thours={}\tfiles={}\tbytes={}", py_fstr(hours), recent_n, recent_bytes);
-            if let Some(rec) = doc.get("recent").and_then(|v| v.get("items")).and_then(|v| v.as_array()) {
+            let _ = writeln!(
+                w,
+                "recent\thours={}\tfiles={}\tbytes={}",
+                py_fstr(hours),
+                recent_n,
+                recent_bytes
+            );
+            if let Some(rec) = doc
+                .get("recent")
+                .and_then(|v| v.get("items"))
+                .and_then(|v| v.as_array())
+            {
                 for r in rec {
                     let _ = writeln!(
                         w,
@@ -446,5 +490,9 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
 fn st0_pending(st0: &Option<Value>) -> Option<Vec<String>> {
     let st = st0.as_ref()?;
     let arr = st.get("pending")?.as_array()?;
-    Some(arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+    Some(
+        arr.iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect(),
+    )
 }
