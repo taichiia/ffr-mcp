@@ -59,7 +59,7 @@ If your agent can run shell commands, just give it this prompt:
 Deploy the ffr MCP server on this Windows machine.
 1. If you have the ffr repo checked out, cd into it; if not, ask me for the local path (or clone it).
 2. Build if needed: cargo build --release --target x86_64-pc-windows-msvc
-   (if cargo is missing, stop and tell me to install Rust from https://rustup.rs plus VS Build Tools first).
+   (if cargo is missing, install Rust from https://rustup.rs plus VS Build Tools first).
 3. Run: powershell -ExecutionPolicy Bypass -File .\install.ps1
    It installs to %LOCALAPPDATA%\Programs\ffr\ffr.exe, adds it to PATH, and merges the "ff" server
    into Claude Desktop's claude_desktop_config.json and ~\.codex\config.toml (existing files are
