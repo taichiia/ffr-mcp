@@ -10,8 +10,6 @@
 - **命令行** — 与 MCP 工具同名的命令：`ffr.exe grep ERROR C:\logs --ignore-case`。
 - **单次调用** — `ffr.exe call TOOL '{json}'`。
 
-全原生 Windows API 实现（无 Python/Electron/Node 运行时）。它是 Python 版 `ff` 工具的 Rust 重写。
-
 ## 为什么选 ffr
 
 - **快**：进程启动 ~10 ms（比 `findstr` 还快）；流式 `grep` 在大日志和上千个小文件上都快于 `findstr`；`report` 一次遍历给出全部结论（不用扫五遍）。
