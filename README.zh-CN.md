@@ -61,7 +61,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 请在本机（Windows）部署 ffr MCP 服务器：
 1. 如果已有 ffr 仓库就进入该目录；没有就问我本地路径（或自行 clone）。
 2. 如未构建：cargo build --release --target x86_64-pc-windows-msvc
-   （若找不到 cargo，先停下并告诉我安装 Rust（https://rustup.rs）和 VS Build Tools）。
+   （若找不到 cargo，安装 Rust（https://rustup.rs）和 VS Build Tools）。
 3. 运行：powershell -ExecutionPolicy Bypass -File .\install.ps1
    它会装到 %LOCALAPPDATA%\Programs\ffr\ffr.exe、加入 PATH，并把 "ff" 服务器合并进
    Claude Desktop 的 claude_desktop_config.json 与 ~\.codex\config.toml
