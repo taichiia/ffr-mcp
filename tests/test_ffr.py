@@ -141,6 +141,68 @@ class Mcp:
             pass
 
 
+
+def start_hang_http():
+    """TCP server that accepts a request then never responds.
+
+    Returns (port, stop_event, client_gone_event); client_gone is set once the
+    client closes the connection.
+    """
+    import socket
+
+    hold = threading.Event()
+    gone = threading.Event()
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    port = srv.getsockname()[1]
+
+    def run():
+        c = None
+        try:
+            srv.settimeout(0.2)
+            end = time.time() + 10.0
+            while not hold.is_set() and time.time() < end and c is None:
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+            if c is not None:
+                try:
+                    c.settimeout(0.5)
+                    c.recv(4096)
+                except Exception:
+                    pass
+                c.settimeout(0.1)
+                dl = time.time() + 8.0
+                while not hold.is_set() and time.time() < dl:
+                    try:
+                        d = c.recv(4096)
+                        if d == b"":
+                            gone.set()
+                            break
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        gone.set()
+                        break
+        finally:
+            try:
+                if c is not None:
+                    c.close()
+            except Exception:
+                pass
+            try:
+                srv.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=run, daemon=True).start()
+    return port, hold, gone
+
+
 def main():
     # ---------- basic ----------
     rc, out, err = run_cli(["--version"])
@@ -554,57 +616,7 @@ def main():
     check("mcp EOF cancels run child (no orphan)", was_running and not still_running, (was_running, still_running))
 
     # ---------- MCP EOF cancels a hanging fetch (curl killed, no shutdown hang) ----------
-    import socket
-    hold = threading.Event()
-    client_gone = threading.Event()
-    hs = socket.socket()
-    hs.bind(("127.0.0.1", 0))
-    hs.listen(5)
-    hport = hs.getsockname()[1]
-
-    def _hang_http():
-        c = None
-        try:
-            hs.settimeout(0.2)
-            end = time.time() + 8.0
-            while not hold.is_set() and time.time() < end and c is None:
-                try:
-                    c, _ = hs.accept()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-            if c is not None:
-                try:
-                    c.settimeout(0.5)
-                    c.recv(4096)
-                except Exception:
-                    pass
-                c.settimeout(0.1)
-                dl = time.time() + 5.0
-                while not hold.is_set() and time.time() < dl:
-                    try:
-                        d = c.recv(4096)
-                        if d == b"":
-                            client_gone.set()
-                            break
-                    except socket.timeout:
-                        continue
-                    except OSError:
-                        client_gone.set()
-                        break
-        finally:
-            try:
-                if c is not None:
-                    c.close()
-            except Exception:
-                pass
-            try:
-                hs.close()
-            except Exception:
-                pass
-
-    threading.Thread(target=_hang_http, daemon=True).start()
+    hport, hold, client_gone = start_hang_http()
     mh = Mcp()
     mh.init("2025-03-26")
     mh.send({"jsonrpc": "2.0", "id": 88002, "method": "tools/call",
@@ -622,6 +634,44 @@ def main():
     hold.set()
     check("mcp EOF cancels hanging fetch",
           rc_h == 0 and hang_el < 2.5 and gone, (rc_h, round(hang_el, 2), gone))
+
+    # ---------- fetch(out=PATH) also uses the Job/watcher path ----------
+    port2, hold2, gone2 = start_hang_http()
+    mc = Mcp()
+    mc.init("2025-03-26")
+    mc.rid += 1
+    fid = mc.rid
+    fout = os.path.join(TMP, "fetch-hang.out")
+    mc.send({"jsonrpc": "2.0", "id": fid, "method": "tools/call",
+             "params": {"name": "fetch", "arguments": {"url": "http://127.0.0.1:%d/hang" % port2, "timeout": 0, "out": fout}}})
+    time.sleep(0.6)
+    mc.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": fid}})
+    quiet_c, resp_c = mc.await_no_id(fid, 1.0)
+    closed2 = gone2.wait(2.0)
+    alive_c = mc.req("ping", timeout=3) is not None
+    hold2.set()
+    mc.close()
+    check("mcp cancel terminates fetch out=PATH curl",
+          quiet_c and closed2 and alive_c, (quiet_c, closed2, alive_c, resp_c))
+
+    port3, hold3, gone3 = start_hang_http()
+    meo = Mcp()
+    meo.init("2025-03-26")
+    meo.send({"jsonrpc": "2.0", "id": 88003, "method": "tools/call",
+              "params": {"name": "fetch", "arguments": {"url": "http://127.0.0.1:%d/hang" % port3, "timeout": 0, "out": fout}}})
+    time.sleep(0.6)
+    t0 = time.time()
+    meo.p.stdin.close()
+    try:
+        rc_eo = meo.p.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        rc_eo = None
+        meo.p.kill()
+    eo_el = time.time() - t0
+    closed3 = gone3.wait(2.0)
+    hold3.set()
+    check("mcp EOF terminates fetch out=PATH curl",
+          rc_eo == 0 and eo_el < 2.5 and closed3, (rc_eo, round(eo_el, 2), closed3))
 
     # ---------- time formatting + --since parsing (Win32 tz, no chrono) ----------
     tdir = os.path.join(TMP, "tfmt")

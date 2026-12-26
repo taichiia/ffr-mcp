@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — hardening follow-up (sixth external review)
+
+- **fetch(out=PATH) cancellation + Job cleanup (P2)**: the `-o FILE` output mode now goes through the same `spawn` + Job Object (`KILL_ON_JOB_CLOSE`) + cancellation watcher path as stdout streaming (no more blocking `status()`), so `notifications/cancelled` and stdin EOF terminate curl in both modes. `assign_child` is checked; if Job assignment fails/unavailable the watcher falls back to `TerminateProcess` on the child PID instead of leaving it untracked.
+- **Tests**: `tests/test_ffr.py` is now 84 checks (adds explicit-cancel and stdin-EOF regressions for hanging `fetch(out=PATH, timeout=0)`).
+
 ## Unreleased — hardening follow-up (fifth external review)
 
 - **MCP EOF shutdown grace + fetch cancellation (P2)**: `fetch` now puts curl in a Job Object (`KILL_ON_JOB_CLOSE`) and watches the call's cancel token, terminating curl within ~25 ms on cancellation; stdin EOF waits at most 1 s for workers to finish and then exits (Job handles close, child trees die via `KILL_ON_JOB_CLOSE`), so tools that cannot be cancelled no longer block shutdown indefinitely.

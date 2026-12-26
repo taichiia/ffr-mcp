@@ -59,6 +59,33 @@ pub fn cmd_open(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
 }
 
+#[cfg(windows)]
+fn terminate_pid(pid: u32) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn TerminateProcess(h: *mut std::ffi::c_void, code: u32) -> i32;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(0x0001, 0, pid); // PROCESS_TERMINATE
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn terminate_pid(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        kill(pid as i32, 9);
+    }
+}
+
 // ------------------------------- fetch ------------------------------------ //
 pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
     let url = a.str("url");
@@ -99,11 +126,88 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
         c.arg("-o").arg(o);
     }
     c.arg("--").arg(&url);
+    // Both modes (stdout stream and -o FILE) go through spawn + Job/watcher so
+    // notifications/cancelled and EOF cleanup terminate curl instead of leaving
+    // it blocked or orphaned. Stream stdout directly to the caller (bounded
+    // memory); collect at most 64 KiB of stderr for diagnostics.
+    if out.is_some() {
+        c.stdout(Stdio::null());
+    } else {
+        c.stdout(Stdio::piped());
+    }
+    c.stderr(Stdio::piped());
+    let mut child = c
+        .spawn()
+        .map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
+    // Put curl in a Job Object (KILL_ON_JOB_CLOSE) and terminate it on MCP
+    // cancellation: a server that accepts the connection and never responds
+    // with timeout=0 must not hold an EOF shutdown (or an abort) open.
+    let job = match crate::run::winjob::Job::new() {
+        Some(j) => {
+            if j.assign_child(&child) {
+                Some(Arc::new(j))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let pid = child.id();
+    let finished = Arc::new(AtomicBool::new(false));
+    let watcher = match crate::mcp::current_cancel() {
+        Some(tok) => {
+            let fin = finished.clone();
+            let job_w = job.clone();
+            Some(std::thread::spawn(move || {
+                while !fin.load(Ordering::Relaxed) {
+                    if tok.load(Ordering::Relaxed) {
+                        match &job_w {
+                            Some(j) => j.terminate(),
+                            // Job assignment failed/unavailable: kill curl directly.
+                            None => terminate_pid(pid),
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }))
+        }
+        None => None,
+    };
+    let mut se = match child.stderr.take() {
+        Some(s) => s,
+        None => return Err("ff fetch: no stderr pipe".to_string()),
+    };
+    let rt = std::thread::spawn(move || {
+        let mut capped: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match se.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if capped.len() < 65536 {
+                        let take = std::cmp::min(65536 - capped.len(), n);
+                        capped.extend_from_slice(&buf[..take]);
+                    }
+                }
+            }
+        }
+        capped
+    });
+    if let Some(mut so) = child.stdout.take() {
+        let _ = std::io::copy(&mut so, &mut *cx.out);
+    }
+    let wait_res = child.wait();
+    finished.store(true, Ordering::Relaxed);
+    if let Some(w) = watcher {
+        let _ = w.join();
+    }
+    drop(job);
+    let st = wait_res.map_err(|e| format!("ff fetch: cannot wait for {}: {}", curl, e))?;
+    let se_bytes = rt.join().unwrap_or_default();
+    let _ = cx.err.write_all(&se_bytes);
+    let code = st.code().unwrap_or(-1);
     if let Some(o) = &out {
-        let st = c
-            .status()
-            .map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
-        let code = st.code().unwrap_or(-1);
         if code == 0 {
             let sz = std::fs::metadata(o).map(|m| m.len()).unwrap_or(0);
             let _ = writeln!(cx.out, "saved {} ({} bytes)", o, sz);
@@ -112,68 +216,7 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
             Err(format!("ff fetch: curl exited with code {}", code))
         }
     } else {
-        // Stream stdout straight to the caller's writer (bounded memory even for
-        // a huge response); collect at most 64 KiB of stderr for diagnostics.
-        c.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = c
-            .spawn()
-            .map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
-        // Put curl in a Job Object (KILL_ON_JOB_CLOSE) and terminate it on MCP
-        // cancellation: a server that accepts the connection and never responds
-        // with timeout=0 must not hold an EOF shutdown (or an abort) open.
-        let job = crate::run::winjob::Job::new().map(|j| {
-            j.assign_child(&child);
-            Arc::new(j)
-        });
-        let finished = Arc::new(AtomicBool::new(false));
-        let watcher = match (crate::mcp::current_cancel(), job.clone()) {
-            (Some(tok), Some(j)) => {
-                let fin = finished.clone();
-                Some(std::thread::spawn(move || {
-                    while !fin.load(Ordering::Relaxed) {
-                        if tok.load(Ordering::Relaxed) {
-                            j.terminate();
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                }))
-            }
-            _ => None,
-        };
-        let mut se = match child.stderr.take() {
-            Some(s) => s,
-            None => return Err("ff fetch: no stderr pipe".to_string()),
-        };
-        let rt = std::thread::spawn(move || {
-            let mut capped: Vec<u8> = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                match se.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if capped.len() < 65536 {
-                            let take = std::cmp::min(65536 - capped.len(), n);
-                            capped.extend_from_slice(&buf[..take]);
-                        }
-                    }
-                }
-            }
-            capped
-        });
-        if let Some(mut so) = child.stdout.take() {
-            let _ = std::io::copy(&mut so, &mut *cx.out);
-        }
-        let wait_res = child.wait();
-        finished.store(true, Ordering::Relaxed);
-        if let Some(w) = watcher {
-            let _ = w.join();
-        }
-        drop(job);
-        let st = wait_res.map_err(|e| format!("ff fetch: cannot wait for {}: {}", curl, e))?;
-        let se_bytes = rt.join().unwrap_or_default();
-        let _ = cx.err.write_all(&se_bytes);
-        Ok(st.code().unwrap_or(-1))
+        Ok(code)
     }
 }
 
