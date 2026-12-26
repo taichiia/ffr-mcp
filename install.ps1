@@ -47,6 +47,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Windows PowerShell 5.1 can inherit PowerShell 7's PSModulePath from CI/agent shells,
+# which breaks autoloading of its own built-in modules (e.g. Get-FileHash).
+$psHomeModules = $PSHOME + '\Modules'
+if ($env:PSModulePath -notlike ($psHomeModules + '*')) {
+    if ($env:PSModulePath) { $env:PSModulePath = $psHomeModules + ';' + $env:PSModulePath }
+    else { $env:PSModulePath = $psHomeModules }
+}
+Import-Module -Name ($psHomeModules + '\Microsoft.PowerShell.Utility') -Force -ErrorAction SilentlyContinue
+
 function Say([string]$m) { Write-Host "[ffr] $m" }
 
 function Get-FfrVersion([string]$Path) {
