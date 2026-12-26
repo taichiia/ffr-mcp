@@ -545,75 +545,22 @@ fn grep_one_file(
                     }
                 }
             } else {
-                // big binary + regex: chunked regex scan
-                let ch = 4 * 1024 * 1024usize;
-                let mut carry: Vec<u8> = Vec::new();
-                let mut base = 0usize;
-                let keep = 2048usize;
-                let mut last_end: i64 = -1;
-                loop {
-                    let mut chunk = vec![0u8; ch];
-                    let mut k = 0usize;
-                    while k < ch {
-                        match f.read(&mut chunk[k..]) {
-                            Ok(0) => break,
-                            Ok(n) => k += n,
-                            Err(_) => break,
-                        }
-                    }
-                    if k == 0 && carry.is_empty() {
-                        break;
-                    }
-                    let mut data = Vec::with_capacity(carry.len() + k);
-                    data.extend_from_slice(&carry);
-                    data.extend_from_slice(&chunk[..k]);
-                    let mut pos = 0usize;
-                    let mut hit_files_only = false;
-                    while pos <= data.len() && !st.stop {
-                        let mm = match re
-                            .expect("regex compiled for non-literal patterns")
-                            .find(&data[pos..])
-                        {
-                            Some(m) => m,
-                            None => break,
-                        };
-                        let m = pos + mm.start();
-                        let off = base + m;
-                        if (off as i64) >= last_end {
-                            let a = m.saturating_sub(20);
-                            let b = std::cmp::min(data.len(), m + 80);
-                            let snip: String = data[a..b]
-                                .iter()
-                                .map(|&c| {
-                                    if (32..127).contains(&c) {
-                                        c as char
-                                    } else {
-                                        '.'
-                                    }
-                                })
-                                .collect();
-                            st.rows.push((path_s.clone(), off, snip));
-                            last_end = (base + mm.end()) as i64;
-                            if st.max > 0 && st.rows.len() >= st.max {
-                                st.stop = true;
-                            }
-                            if st.files_only {
-                                hit_files_only = true;
-                                break;
-                            }
-                        }
-                        pos = m + std::cmp::max(1, mm.end() - mm.start());
-                    }
-                    if st.stop || hit_files_only || k == 0 {
-                        break;
-                    }
-                    if data.len() > keep {
-                        carry = data[data.len() - keep..].to_vec();
-                        base += data.len() - keep;
-                    } else {
-                        carry = data;
-                    }
+                // big binary + regex: read the whole file (already bounded by
+                // max_file_size, default 64 MiB) so a match spanning any chunk
+                // boundary is found. A fixed-carry chunked scan silently dropped
+                // long matches (e.g. A{3000} straddling a 4 MiB chunk edge).
+                let mut data: Vec<u8> = Vec::with_capacity((size as usize).min(64 << 20));
+                if f.read_to_end(&mut data).is_err() {
+                    return;
                 }
+                grep_scan_regex(
+                    &data,
+                    re.expect("regex compiled for non-literal patterns"),
+                    pf,
+                    true,
+                    &path_s,
+                    st,
+                );
             }
         } else {
             // big text: stream lines
@@ -662,26 +609,10 @@ fn grep_one_file(
         return;
     }
 
-    // small file: mmap it when possible (avoids a heap copy of the whole file),
-    // else use the 8 KiB head (+ the rest when the file is larger than that).
-    if size >= 65536 {
-        if let Ok(mm) = unsafe { memmap2::Mmap::map(&f) } {
-            let data: &[u8] = &mm;
-            if let Some(nd) = needle {
-                grep_scan_literal(data, nd, ic, st.binary, &path_s, st);
-            } else {
-                let re = re.expect("regex compiled for non-literal patterns");
-                let done = match pf {
-                    Some(pf) => grep_scan_regex_parallel(data, re, pf, st.binary, &path_s, st),
-                    None => false,
-                };
-                if !done {
-                    grep_scan_regex(data, re, pf, st.binary, &path_s, st);
-                }
-            }
-            return;
-        }
-    }
+    // Small/medium file: use the 8 KiB head when it holds the whole file, else
+    // read the rest into memory. (No mmap: if a log file is rotated/truncated by
+    // another process while mapped, touching the stale pages can raise
+    // EXCEPTION_IN_PAGE_ERROR and take down the whole MCP server.)
     // The head usually holds the whole file for small files: scan it in place
     // instead of copying into a fresh Vec and issuing another read.
     if hn as u64 >= size {

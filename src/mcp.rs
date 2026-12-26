@@ -1,5 +1,9 @@
 // mcp.rs — MCP stdio server (JSON-RPC), call TOOL, tools; tool argument conversion.
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use serde_json::{Map, Value};
 
@@ -7,6 +11,112 @@ use crate::util::{obj, py_json, Args, Ctx, Val};
 use crate::VERSION;
 
 const TOOLS_JSON: &str = include_str!("mcp_tools.json");
+
+/// Hard limits for the MCP stdio server: one request line, one tool result
+/// text, and concurrent tools/call workers. These keep a misbehaving or
+/// malicious client from exhausting server memory.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BATCH_CALLS: usize = 32;
+const MAX_INFLIGHT: usize = 8;
+
+thread_local! {
+    /// Cancel token of the tool call running on this thread (MCP workers only).
+    static CANCEL_FLAG: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// True when the current MCP tool call was cancelled via notifications/cancelled.
+pub fn cancel_requested() -> bool {
+    CANCEL_FLAG.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|a| a.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    })
+}
+
+/// Cancel token for the current tool call (clone into helper threads).
+pub fn current_cancel() -> Option<Arc<AtomicBool>> {
+    CANCEL_FLAG.with(|c| c.borrow().clone())
+}
+
+/// Writer that retains at most `cap` bytes but counts everything written.
+struct CappedBuf {
+    buf: Vec<u8>,
+    cap: usize,
+    total: u64,
+}
+
+impl CappedBuf {
+    fn new(cap: usize) -> CappedBuf {
+        CappedBuf {
+            buf: Vec::new(),
+            cap,
+            total: 0,
+        }
+    }
+    fn truncated(&self) -> bool {
+        self.total > self.buf.len() as u64
+    }
+}
+
+impl Write for CappedBuf {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.total += data.len() as u64;
+        if self.buf.len() < self.cap {
+            let take = std::cmp::min(self.cap - self.buf.len(), data.len());
+            self.buf.extend_from_slice(&data[..take]);
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Cap one tool result text at MAX_RESULT_BYTES (on a char boundary) and
+/// append a marker when anything was dropped.
+fn cap_result(text: String, produced: Option<u64>) -> String {
+    let orig = text.len();
+    let over = orig > MAX_RESULT_BYTES;
+    let mut s = text;
+    if over {
+        let mut cut = MAX_RESULT_BYTES;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+    if over || produced.is_some() {
+        let p = produced.unwrap_or(orig as u64).max(s.len() as u64);
+        s.push_str(&format!(
+            "\n[ffr-mcp: output truncated: {} bytes produced, showing at most {} bytes; narrow the request]",
+            p, MAX_RESULT_BYTES
+        ));
+    }
+    s
+}
+
+/// Fit a batch item into the remaining batch output budget.
+fn truncate_to_budget(text: String, budget: &mut usize) -> String {
+    if text.len() <= *budget {
+        *budget -= text.len();
+        return text;
+    }
+    let orig = text.len();
+    let mut cut = (*budget).min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut s = text[..cut].to_string();
+    *budget = 0;
+    s.push_str(&format!(
+        "\n[ffr-mcp: batch output limit reached; {} of {} bytes shown]",
+        cut, orig
+    ));
+    s
+}
 
 pub fn tools_value() -> Value {
     serde_json::from_str(TOOLS_JSON).unwrap()
@@ -564,8 +674,20 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
     if calls.is_empty() {
         return ("batch: calls[] is empty".to_string(), true, 1);
     }
+    if calls.len() > MAX_BATCH_CALLS {
+        return (
+            format!(
+                "batch: too many calls ({}; limit {})",
+                calls.len(),
+                MAX_BATCH_CALLS
+            ),
+            true,
+            1,
+        );
+    }
     let mut results: Vec<Value> = Vec::with_capacity(calls.len());
     let mut any_err = false;
+    let mut budget: usize = MAX_RESULT_BYTES;
     for c in &calls {
         let tool = c.get("tool").and_then(|v| v.as_str()).unwrap_or("");
         let args = c
@@ -581,6 +703,7 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
         if is_err {
             any_err = true;
         }
+        let text = truncate_to_budget(text, &mut budget);
         results.push(obj(vec![
             ("tool", Value::String(tool.to_string())),
             ("ok", Value::Bool(!is_err)),
@@ -597,7 +720,8 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
 // --------------------------------------------------------------------------- //
 pub fn call_tool(name: &str, arguments: &Value) -> (String, bool, i32) {
     if name == "batch" {
-        return batch_tool(arguments);
+        let (text, is_err, code) = batch_tool(arguments);
+        return (cap_result(text, None), is_err, code);
     }
     // The MCP stdio channel IS stdin: a tool that reads host stdin would swallow the
     // JSON-RPC stream and deadlock the whole server. Reject in MCP mode (CLI keeps stdin).
@@ -632,16 +756,23 @@ pub fn call_tool(name: &str, arguments: &Value) -> (String, bool, i32) {
     } else {
         return (format!("unknown tool: {}", name), true, 1);
     };
-    let mut out: Vec<u8> = Vec::new();
-    let mut err: Vec<u8> = Vec::new();
+    let mut out = CappedBuf::new(MAX_RESULT_BYTES);
+    let mut err = CappedBuf::new(MAX_RESULT_BYTES);
     let mut cx = Ctx {
         out: &mut out,
         err: &mut err,
     };
-    match crate::dispatch(name, &a, &mut cx) {
+    let res = crate::dispatch(name, &a, &mut cx);
+    let total = out.total + err.total;
+    let produced = if out.truncated() || err.truncated() {
+        Some(total)
+    } else {
+        None
+    };
+    let o = String::from_utf8_lossy(&out.buf).into_owned();
+    let e = String::from_utf8_lossy(&err.buf).into_owned();
+    match res {
         Ok(code) => {
-            let o = String::from_utf8_lossy(&out).into_owned();
-            let e = String::from_utf8_lossy(&err).into_owned();
             let mut text = o.trim_end_matches('\n').to_string();
             let errs = e.trim_matches('\n').to_string();
             if !errs.is_empty() {
@@ -650,13 +781,11 @@ pub fn call_tool(name: &str, arguments: &Value) -> (String, bool, i32) {
                 }
                 text.push_str(&errs);
             }
-            (text, false, code)
+            (cap_result(text, produced), false, code)
         }
         Err(msg) => {
-            let o = String::from_utf8_lossy(&out).into_owned();
-            let e = String::from_utf8_lossy(&err).into_owned();
             let text = format!("{}{}{}", o, e, msg).trim().to_string();
-            (text, true, 1)
+            (cap_result(text, produced), true, 1)
         }
     }
 }
@@ -779,22 +908,106 @@ fn handle(msg: &Value) -> Option<Value> {
     }
 }
 
-fn write_msg(out: &mut dyn Write, v: &Value) {
+fn write_msg(v: &Value) {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
     let _ = writeln!(out, "{}", py_json(v));
     let _ = out.flush();
 }
 
+enum LineRead {
+    Eof,
+    Line,
+    TooLong,
+}
+
+/// Read one newline-terminated line into `buf`, refusing lines longer than
+/// `limit` bytes (the rest of an oversized line is drained and discarded).
+fn read_line_limited(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<LineRead> {
+    loop {
+        let (n, nl, fits) = {
+            let available = match reader.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if available.is_empty() {
+                return Ok(if buf.is_empty() {
+                    LineRead::Eof
+                } else {
+                    LineRead::Line
+                });
+            }
+            let pos = available.iter().position(|b| *b == b'\n');
+            let n = pos.map(|p| p + 1).unwrap_or(available.len());
+            let fits = buf.len() + n <= limit;
+            if fits {
+                buf.extend_from_slice(&available[..n]);
+            }
+            (n, pos, fits)
+        };
+        if !fits {
+            // Oversized line: drop everything and drain through the next newline.
+            buf.clear();
+            reader.consume(n);
+            if nl.is_some() {
+                return Ok(LineRead::TooLong);
+            }
+            loop {
+                let (m, done) = {
+                    let a2 = match reader.fill_buf() {
+                        Ok(b) => b,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    };
+                    if a2.is_empty() {
+                        return Ok(LineRead::TooLong);
+                    }
+                    match a2.iter().position(|b| *b == b'\n') {
+                        Some(p) => (p + 1, true),
+                        None => (a2.len(), false),
+                    }
+                };
+                reader.consume(m);
+                if done {
+                    return Ok(LineRead::TooLong);
+                }
+            }
+        }
+        reader.consume(n);
+        if nl.is_some() {
+            return Ok(LineRead::Line);
+        }
+    }
+}
+
 pub fn run_mcp_server() -> i32 {
     let stdin = io::stdin();
-    let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
-    let mut out = stdout.lock();
+    let inflight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        let st = match read_line_limited(&mut reader, &mut buf, MAX_REQUEST_BYTES) {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        match st {
+            LineRead::Eof => break,
+            LineRead::TooLong => {
+                write_msg(&error(
+                    Value::Null,
+                    -32600,
+                    &format!("request too large (line limit {} bytes)", MAX_REQUEST_BYTES),
+                ));
+                continue;
+            }
+            LineRead::Line => {}
         }
         let s = String::from_utf8_lossy(&buf);
         let t = s.trim();
@@ -804,32 +1017,94 @@ pub fn run_mcp_server() -> i32 {
         let msg: Value = match serde_json::from_str(t) {
             Ok(v) => v,
             Err(_) => {
-                write_msg(&mut out, &error(Value::Null, -32700, "parse error"));
+                write_msg(&error(Value::Null, -32700, "parse error"));
                 continue;
             }
         };
         if let Value::Array(arr) = msg {
             let mut outs: Vec<Value> = Vec::new();
             for m in &arr {
-                if m.is_object() {
-                    if let Some(r) = handle(m) {
-                        outs.push(r);
-                    }
-                } else {
+                if !m.is_object() {
                     outs.push(error(Value::Null, -32600, "invalid request"));
+                    continue;
+                }
+                if m.get("method").and_then(|v| v.as_str()) == Some("tools/call") {
+                    // tools/call runs async and cancellable; reject it in a batch so
+                    // a batch cannot block the server event loop.
+                    let id = m.get("id").cloned().unwrap_or(Value::Null);
+                    outs.push(error(
+                        id,
+                        -32600,
+                        "tools/call is not allowed inside a JSON-RPC batch",
+                    ));
+                    continue;
+                }
+                if let Some(r) = handle(m) {
+                    outs.push(r);
                 }
             }
             if !outs.is_empty() {
-                write_msg(&mut out, &Value::Array(outs));
+                write_msg(&Value::Array(outs));
             }
             continue;
         }
         if !msg.is_object() {
-            write_msg(&mut out, &error(Value::Null, -32600, "invalid request"));
+            write_msg(&error(Value::Null, -32600, "invalid request"));
+            continue;
+        }
+        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if method == "notifications/cancelled" {
+            if let Some(rid) = msg.get("params").and_then(|p| p.get("requestId")) {
+                let key = serde_json::to_string(rid).unwrap_or_default();
+                if let Some(tok) = inflight.lock().unwrap().get(&key) {
+                    tok.store(true, Ordering::Relaxed);
+                }
+            }
+            continue;
+        }
+        if method == "tools/call" {
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            if id.is_null() {
+                write_msg(&error(
+                    Value::Null,
+                    -32600,
+                    "tools/call requires a non-null id",
+                ));
+                continue;
+            }
+            let key = serde_json::to_string(&id).unwrap_or_default();
+            let token = Arc::new(AtomicBool::new(false));
+            {
+                let mut map = inflight.lock().unwrap();
+                if map.len() >= MAX_INFLIGHT {
+                    drop(map);
+                    write_msg(&error(
+                        id,
+                        -32000,
+                        &format!("server busy: {} tool calls already running", MAX_INFLIGHT),
+                    ));
+                    continue;
+                }
+                map.insert(key.clone(), token.clone());
+            }
+            let msg2 = msg.clone();
+            let inflight2 = inflight.clone();
+            thread::spawn(move || {
+                CANCEL_FLAG.with(|c| *c.borrow_mut() = Some(token.clone()));
+                let resp = handle(&msg2);
+                CANCEL_FLAG.with(|c| *c.borrow_mut() = None);
+                let cancelled = token.load(Ordering::Relaxed);
+                inflight2.lock().unwrap().remove(&key);
+                if !cancelled {
+                    if let Some(r) = resp {
+                        write_msg(&r);
+                    }
+                }
+            });
             continue;
         }
         if let Some(r) = handle(&msg) {
-            write_msg(&mut out, &r)
+            write_msg(&r)
         }
     }
     0

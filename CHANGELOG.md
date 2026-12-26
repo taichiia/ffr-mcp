@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — hardening follow-up (third external review)
+
+- **`grep` (P1)**: large binary files (>32 MiB) with regex patterns are now scanned whole-file (bounded by `max_file_size_mb`, default 64 MiB) instead of a 2048-byte-carry chunked scan that silently dropped long matches straddling a chunk edge (e.g. `A{3000}`). The `memmap2` dependency was removed: files are streamed/read instead of mapped, so a log rotated/truncated by another process cannot raise `EXCEPTION_IN_PAGE_ERROR` and take down the server.
+- **MCP hardening (P2)**: request lines are capped at 1 MiB (oversized lines get a JSON-RPC `-32600` error and are drained without killing the server); tool result text is captured through a 2 MiB capped writer (extra bytes counted, explicit truncation marker appended); `batch` allows at most 32 calls and shares the 2 MiB budget; `tools/call` runs on worker threads (max 8 in flight, `-32000` busy error) so `ping`/`tools/list` stay responsive, and `notifications/cancelled` sets a cancel token — `watch` (timer/CancelIoEx) and `run` (kills the job tree, exit 130) abort, and the cancelled call's response is suppressed. `tools/call` inside a JSON-RPC batch array is rejected (`-32600`). `fetch` now streams stdout to the caller's writer and caps collected stderr at 64 KiB instead of buffering the whole response.
+- **`install.ps1` convergence (P2)**: an existing `[mcp_servers.ff]` table is replaced in place with the current install path (other tables and content preserved), and Claude/Codex configs are re-read after writing to verify the `ff` command path; also upserts the `ff` row in CC Switch's SQLite `mcp_servers` table with `enabled_codex = 1` (preserving existing enabled flags and other rows, verified read-back) via Python's sqlite3 — controlled by `-SkipCcSwitch` / `-CcSwitchDb`.
+- **`chrono` removed (P3)**: `tstr` and `parse_since` now use the Win32 time-zone APIs (`SystemTimeToTzSpecificLocalTime` / `TzSpecificLocalTimeToSystemTime`; pure-UTC fallback on non-Windows), clearing RUSTSEC-2026-0543 (unmaintained) and dropping the dependency.
+- **Tests**: `tests/test_ffr.py` is now 69 checks, adding regressions for the >32 MiB binary cross-chunk regex, MCP oversized request line / batch-array rejection / call-count cap / result & batch byte caps / async `watch` / cancellation of `watch` and `run` / streaming `fetch`, local-time formatting and `--since` parsing, and `install.ps1` convergence + CC Switch upsert.
+
 ## Unreleased — security & correctness hardening (second external review)
 
 - **Bundled SQLite upgraded**: `rusqlite` 0.32 → 0.41 (`libsqlite3-sys` 0.30.1 → 0.39.1, SQLite 3.54.1; fixes CVE-2026-119375 / RUSTSEC-2026-0459). MSRV is now Rust 1.89.

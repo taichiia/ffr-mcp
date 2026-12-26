@@ -1,5 +1,6 @@
 // misc.rs — ff open / fetch / schedule (host-side conveniences).
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 
 use crate::util::{Args, CmdResult, Ctx};
 
@@ -108,12 +109,41 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
             Err(format!("ff fetch: curl exited with code {}", code))
         }
     } else {
-        let o = c
-            .output()
+        // Stream stdout straight to the caller's writer (bounded memory even for
+        // a huge response); collect at most 64 KiB of stderr for diagnostics.
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c
+            .spawn()
             .map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
-        let _ = cx.out.write_all(&o.stdout);
-        let _ = cx.err.write_all(&o.stderr);
-        Ok(o.status.code().unwrap_or(-1))
+        let mut se = match child.stderr.take() {
+            Some(s) => s,
+            None => return Err("ff fetch: no stderr pipe".to_string()),
+        };
+        let rt = std::thread::spawn(move || {
+            let mut capped: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match se.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if capped.len() < 65536 {
+                            let take = std::cmp::min(65536 - capped.len(), n);
+                            capped.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+            capped
+        });
+        if let Some(mut so) = child.stdout.take() {
+            let _ = std::io::copy(&mut so, &mut *cx.out);
+        }
+        let st = child
+            .wait()
+            .map_err(|e| format!("ff fetch: cannot wait for {}: {}", curl, e))?;
+        let se_bytes = rt.join().unwrap_or_default();
+        let _ = cx.err.write_all(&se_bytes);
+        Ok(st.code().unwrap_or(-1))
     }
 }
 

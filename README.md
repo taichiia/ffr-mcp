@@ -45,11 +45,11 @@ The script will:
 
 1. build `ffr.exe` with cargo if needed (or reuse an existing binary / the installed copy),
 2. install it to `%LOCALAPPDATA%\Programs\ffr\ffr.exe` and add that folder to the user PATH,
-3. register the `ff` MCP server in Claude Desktop's `claude_desktop_config.json` and Codex's `~/.codex/config.toml` (each existing file is backed up as `*.bak-<timestamp>`; other MCP servers are left untouched).
+3. register the `ff` MCP server in Claude Desktop's `claude_desktop_config.json`, Codex's `~/.codex/config.toml`, and (when Python + CC Switch are available) CC Switch's `mcp_servers` table with `enabled_codex = 1`; configs are re-read after writing, and an existing `[mcp_servers.ff]` block is updated in place to the current path (each existing config file is backed up as `*.bak-<timestamp>`; other MCP servers and CC Switch rows are left untouched).
 
-Then restart Claude Desktop / Codex to load the server.
+Then restart Claude Desktop / Codex / CC Switch to load the server.
 
-Options: `-Exe <path>` (use this binary), `-NoBuild`, `-SkipClaude`, `-SkipCodex`, `-SkipPath`, `-InstallDir <dir>`, `-ClaudeConfig <file>`, `-CodexConfig <file>`.
+Options: `-Exe <path>` (use this binary), `-NoBuild`, `-SkipClaude`, `-SkipCodex`, `-SkipCcSwitch`, `-SkipPath`, `-InstallDir <dir>`, `-ClaudeConfig <file>`, `-CodexConfig <file>`, `-CcSwitchDb <file>`.
 
 ### Deploy prompt (paste to your AI agent)
 
@@ -62,17 +62,19 @@ Deploy the ffr MCP server on this Windows machine.
    (if cargo is missing, install Rust from https://rustup.rs plus VS Build Tools first).
 3. Run: powershell -ExecutionPolicy Bypass -File .\install.ps1
    It installs to %LOCALAPPDATA%\Programs\ffr\ffr.exe, adds it to PATH, and merges the "ff" server
-   into Claude Desktop's claude_desktop_config.json and ~\.codex\config.toml (existing files are
-   backed up first; do not remove or modify other MCP servers).
+   into Claude Desktop's claude_desktop_config.json, ~\.codex\config.toml and CC Switch's mcp_servers
+   table (existing configs are backed up first; an existing [mcp_servers.ff] block is updated to the
+   new path; do not remove or modify other MCP servers).
 4. Verify the install output shows "ffr 3.3-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
-   and that the configs contain mcpServers.ff / [mcp_servers.ff] with command ...\ffr.exe, args ["mcp"].
-5. When done, tell me to fully quit and restart Claude Desktop / Codex, then confirm the ff MCP server
-   connected with 36 tools (a quick ls of any folder is enough to test).
+   and that the configs contain mcpServers.ff / [mcp_servers.ff] with command ...\ffr.exe, args ["mcp"]
+   (and CC Switch shows ff enabled for Codex).
+5. When done, tell me to fully quit and restart Claude Desktop / Codex / CC Switch, then confirm the ff
+   MCP server connected with 36 tools (a quick ls of any folder is enough to test).
 ```
 
 ## Use as an MCP server
 
-`ffr.exe mcp` speaks MCP over stdio (newline-delimited JSON-RPC 2.0). `initialize` negotiates one of the supported protocol versions (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; anything else gets `2025-03-26`). Tools are served via `tools/list` / `tools/call`.
+`ffr.exe mcp` speaks MCP over stdio (newline-delimited JSON-RPC 2.0). `initialize` negotiates one of the supported protocol versions (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; anything else gets `2025-03-26`). Tools are served via `tools/list` / `tools/call`. Each stdin line is capped at 1 MiB (oversized lines get a `-32600` error and the server keeps running); one tool result text is capped at 2 MiB with an explicit truncation marker; `batch` allows up to 32 calls sharing that 2 MiB budget. `tools/call` runs on a worker thread (up to 8 concurrent) so `ping` / `tools/list` stay responsive, and `notifications/cancelled` aborts a running `watch` or `run` (suppressing its response).
 
 Claude Desktop (`claude_desktop_config.json`):
 
@@ -150,7 +152,7 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 | `big` | Largest files under a tree (optional `hours` recency filter). |
 | `recent` | Files modified within the last N hours / since a date. |
 | `find` | Find files/dirs by name glob, size, age; `detail` gives stat rows. |
-| `grep` | Regex/literal search in files → `path:line:text`. `ignore_case`, `files_only`, `max`, `binary` (byte offset + printable snippet), `max_file_size_mb` (0 = unlimited; >32 MB files are streamed). |
+| `grep` | Regex/literal search in files → `path:line:text`. `ignore_case`, `files_only`, `max`, `binary` (byte offset + printable snippet), `max_file_size_mb` (0 = unlimited; >32 MB text is streamed line-by-line, >32 MB binary + regex is scanned whole-file within the `max_file_size_mb` bound; no mmap). |
 | `read` | Print lines of a file: `head` / `tail` (seeks for large files) / `start`+`lines` / `all`; `number` adds line numbers. |
 | `index` | Scan a tree once into a SQLite snapshot (`db`); `exclude` prunes directories (repeatable glob). |
 | `diff` | Compare two index snapshots: added / removed / grew / shrank. |
@@ -193,6 +195,8 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 - Over MCP, **`write stdin=true` and `run stdin="-"` are rejected** — host stdin is the JSON-RPC channel. (Both work in CLI mode.)
 - `restart` of the app that hosts the current MCP session (e.g. `claude`) drops that session's connection; the relaunch is scheduled first, so the app comes back after `wait` seconds.
 - `--elevate` on `run` triggers a UAC prompt; without it everything runs at the caller's integrity level.
+- MCP stdio limits: request lines ≤ 1 MiB, result text ≤ 2 MiB (explicit truncation marker), ≤ 32 calls per `batch` (shared 2 MiB budget), ≤ 8 concurrent `tools/call`; `notifications/cancelled` stops a running `watch`/`run`.
+- `grep` never memory-maps files (streams/reads instead), so a log rotated/truncated by another process cannot raise `EXCEPTION_IN_PAGE_ERROR` in the server.
 
 ## Tests
 
@@ -200,7 +204,7 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-50 checks: MCP protocol negotiation / tool schema / stdin guards, filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), cwd-hijack and grep boundary/empty-pattern regressions, query read-only (ATTACH / VACUUM INTO), run tree-timeout, restart creation-time kill, and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Needs a Windows desktop session; no admin rights required.
+69 checks: MCP protocol negotiation / tool schema / stdin guards, MCP hardening (oversized request line, result/batch byte caps, async `watch`, `notifications/cancelled` for `watch`/`run`, streaming `fetch`), filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), cwd-hijack, grep boundary/empty-pattern and >32 MB binary cross-chunk regressions, query read-only (ATTACH / VACUUM INTO), run tree-timeout, restart creation-time kill, time formatting / `--since` parsing, install.ps1 config convergence + CC Switch upsert, and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Needs a Windows desktop session; no admin rights required.
 
 ## Keywords / topics
 

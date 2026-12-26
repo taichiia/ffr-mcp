@@ -9,6 +9,7 @@ the resulting exe path.
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -45,17 +46,53 @@ class Mcp:
         self.p = subprocess.Popen([EXE, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.q = queue.Queue()
         self.rid = 0
+        self.pending = []
         threading.Thread(target=self._rd, daemon=True).start()
 
     def _rd(self):
         for line in iter(self.p.stdout.readline, b""):
             self.q.put(line)
 
-    def send(self, obj):
-        self.p.stdin.write((json.dumps(obj) + "\n").encode())
+    def send_raw(self, data):
+        self.p.stdin.write(data)
         self.p.stdin.flush()
 
+    def send(self, obj):
+        self.send_raw((json.dumps(obj) + "\n").encode())
+
+    def expect_obj(self, timeout=10):
+        try:
+            line = self.q.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError("no response")
+        return json.loads(line)
+
+    def await_no_id(self, rid, timeout):
+        """Wait up to timeout; return (True, None) if no response for id arrives."""
+        dl = time.time() + timeout
+        for i, r in enumerate(self.pending):
+            if r.get("id") == rid:
+                return False, self.pending.pop(i)
+        while True:
+            rem = dl - time.time()
+            if rem <= 0:
+                return True, None
+            try:
+                line = self.q.get(timeout=rem)
+            except queue.Empty:
+                return True, None
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if r.get("id") == rid:
+                return False, r
+            self.pending.append(r)
+
     def _await(self, rid, timeout):
+        for i, r in enumerate(self.pending):
+            if r.get("id") == rid:
+                return self.pending.pop(i)
         dl = time.time() + timeout
         while time.time() < dl:
             try:
@@ -68,6 +105,7 @@ class Mcp:
                 continue
             if r.get("id") == rid:
                 return r
+            self.pending.append(r)
         raise TimeoutError("no response id=%s" % rid)
 
     def init(self, ver):
@@ -242,6 +280,84 @@ def main():
     rc, out, err = run_cli(["job", "logs", jid3])
     check("job logs full stream", rc == 0 and out.replace(b"\r\n", b"\n") == b"L1\nL2\nL3\n", out[:80])
 
+    # ---------- MCP hardening: request/result caps, async call, cancel ----------
+    m = Mcp()
+    m.init("2025-03-26")
+    m.send_raw(b"{" + b" " * (2 * 1024 * 1024) + b"}\n")
+    try:
+        r = m._await(None, 5)
+    except TimeoutError:
+        r = {}
+    err_obj = r.get("error", {}) if isinstance(r, dict) else {}
+    alive_big = m.req("ping", timeout=5) is not None
+    check("mcp oversized request line rejected, server alive", err_obj.get("code") == -32600 and "too large" in str(err_obj.get("message", "")) and alive_big, r)
+
+    m.send_raw((json.dumps([{"jsonrpc": "2.0", "id": 99001, "method": "tools/call", "params": {"name": "ls", "arguments": {"path": TMP}}}]) + "\n").encode())
+    try:
+        br = m.expect_obj(5)
+    except TimeoutError:
+        br = None
+    check("mcp batch array rejects tools/call", isinstance(br, list) and len(br) == 1 and br[0].get("error", {}).get("code") == -32600, br)
+
+    text, is_err = m.tool("batch", {"calls": [{"tool": "stat", "args": {"path": TMP}}] * 33}, timeout=10)
+    check("mcp batch call count capped", is_err and "too many calls" in text, text[:120])
+
+    capf = os.path.join(TMP, "cap-read.txt")
+    with open(capf, "wb") as f:
+        f.write((b"abcdefghij" * 1024) * 320)  # ~3.2 MiB
+    text, is_err = m.tool("read", {"path": capf, "all": True}, timeout=20)
+    check("mcp result bytes capped with truncation marker", (not is_err) and "output truncated" in text and len(text) <= 2 * 1024 * 1024 + 300, (is_err, len(text), text[-120:]))
+    text, is_err = m.tool("batch", {"calls": [{"tool": "read", "args": {"path": capf}}] * 3}, timeout=30)
+    check("mcp batch output shares a byte budget", len(text) <= 2 * 1024 * 1024 + 600 and ("output truncated" in text or "batch output limit" in text), (len(text), text[-120:]))
+
+    m.rid += 1
+    wid = m.rid
+    m.send({"jsonrpc": "2.0", "id": wid, "method": "tools/call", "params": {"name": "watch", "arguments": {"path": TMP, "seconds": 30}}})
+    t0 = time.time()
+    pr = m.req("ping", timeout=3)
+    ping_el = time.time() - t0
+    responsive = ping_el < 2.0 and pr is not None
+    m.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": wid, "reason": "test"}})
+    quiet, wresp = m.await_no_id(wid, 1.5)
+    alive_w = m.req("ping", timeout=3) is not None
+    check("mcp watch runs async (ping answered while watching)", responsive, round(ping_el, 2))
+    check("mcp cancel suppresses watch result, server alive", quiet and alive_w, wresp)
+
+    m.rid += 1
+    rid2 = m.rid
+    m.send({"jsonrpc": "2.0", "id": rid2, "method": "tools/call", "params": {"name": "run", "arguments": {"cmd": "ping -n 30 127.0.0.1", "shell": "cmd"}}})
+    time.sleep(0.3)
+    m.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid2}})
+    quiet2, rresp = m.await_no_id(rid2, 2.0)
+    alive_r = m.req("ping", timeout=3) is not None
+    check("mcp cancel kills running run and suppresses result", quiet2 and alive_r, rresp)
+
+    import http.server
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"FETCH-STREAM-OK" if self.path == "/small" else b"X" * (3 * 1024 * 1024)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except Exception:
+                pass
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    try:
+        text, is_err = m.tool("fetch", {"url": "http://127.0.0.1:%d/small" % port}, timeout=20)
+        check("fetch streams response body", (not is_err) and text.strip() == "FETCH-STREAM-OK", (is_err, text[:100]))
+        text, is_err = m.tool("fetch", {"url": "http://127.0.0.1:%d/big" % port}, timeout=30)
+        check("fetch big body capped by MCP result limit", (not is_err) and "output truncated" in text and len(text) <= 2 * 1024 * 1024 + 300, (is_err, len(text), text[-100:]))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    m.close()
+
     # ---------- fetch hardening ----------
     m = Mcp()
     m.init("2025-03-26")
@@ -283,6 +399,15 @@ def main():
     rc, out, err = run_cli(["grep", "ZZZneeded[0-9]+", bf], timeout=30)
     hits = out.splitlines()
     check("grep parallel boundary keeps straddling matches", rc == 0 and len(hits) == 5 and all(h.endswith(b":ZZZneeded1") for h in hits), (rc, len(hits), err[:120]))
+
+    # big (>32 MiB) binary + regex: whole-file scan catches matches spanning chunk edges
+    bb = os.path.join(TMP, "grep-big-binary.bin")
+    with open(bb, "wb") as f:
+        f.write(b"\x00" * (33 * 1024 * 1024))
+        f.seek(4 * 1024 * 1024 - 2600)
+        f.write(b"A" * 3000)
+    rc, out, err = run_cli(["grep", "A{3000}", bb, "--binary"], timeout=60)
+    check("grep big binary regex finds cross-chunk match", rc == 0 and b":4191704:" in out, (rc, out[:120], err[:120]))
 
     ep = os.path.join(TMP, "empty-pat.txt")
     open(ep, "wb").write(b"abc\n")
@@ -345,6 +470,127 @@ def main():
     if not dead:
         rp.kill()
     check("restart kills by held handle (json)", rc == 0 and dead and rj.get("kill", [{}])[0].get("ok") is True, (rc, out[:160], err[:100]))
+
+    # ---------- time formatting + --since parsing (Win32 tz, no chrono) ----------
+    tdir = os.path.join(TMP, "tfmt")
+    os.makedirs(tdir, exist_ok=True)
+    tf = os.path.join(tdir, "timefmt.txt")
+    open(tf, "w").write("x")
+    tstamp = 1700000000
+    os.utime(tf, (tstamp, tstamp))
+    want_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(tstamp))
+    rc, out, err = run_cli(["report", tdir, "--json"], timeout=20)
+    got_time = ""
+    try:
+        got_time = json.loads(out.decode("utf-8", "replace"))["items"][0]["time"]
+    except Exception:
+        pass
+    check("report time matches local time formatting", rc == 0 and got_time == want_time, (rc, got_time, want_time))
+
+    exact = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(tstamp))
+    later = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(tstamp + 60))
+    rc, out, err = run_cli(["recent", tdir, "--since", exact, "--json"], timeout=20)
+    check("recent --since exact local time includes file", rc == 0 and b"timefmt.txt" in out, (rc, out[:120], err[:80]))
+    rc, out, err = run_cli(["recent", tdir, "--since", later, "--json"], timeout=20)
+    check("recent --since later local time excludes file", b"timefmt.txt" not in out, (rc, out[:120], err[:80]))
+
+    # ---------- install.ps1: converge configs, verify, CC Switch registration ----------
+    import sqlite3
+    ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if not os.path.exists(ps):
+        ps = shutil.which("powershell") or "powershell"
+    inst_root = os.path.join(TMP, "install")
+    os.makedirs(inst_root, exist_ok=True)
+    iclaude = os.path.join(inst_root, "claude.json")
+    icodex = os.path.join(inst_root, "codex.toml")
+    iccdb = os.path.join(inst_root, "cc.db")
+    with open(iclaude, "w", encoding="utf-8") as f:
+        json.dump({"mcpServers": {"other": {"command": "keep-me", "args": []}}, "theme": "dark"}, f)
+    with open(icodex, "w", encoding="utf-8") as f:
+        f.write('model = "x"\n\n[mcp_servers.other]\ncommand = "keep-me"\nargs = []\n\n[mcp_servers.ff]\ncommand = "C:/old/stale/ffr.exe"\nargs = ["mcp"]\n\n[profiles.dev]\nx = 1\n')
+    con = sqlite3.connect(iccdb)
+    con.execute("CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT NOT NULL, server_config TEXT NOT NULL, description, homepage, docs, tags TEXT NOT NULL DEFAULT '[]', enabled_claude BOOLEAN NOT NULL DEFAULT 0, enabled_codex BOOLEAN NOT NULL DEFAULT 0)")
+    con.execute("INSERT INTO mcp_servers (id,name,server_config,tags,enabled_claude,enabled_codex) VALUES (?,?,?,?,?,?)", ("other", "other", '{"type":"stdio","command":"keep-me"}', "[]", 0, 1))
+    con.execute("INSERT INTO mcp_servers (id,name,server_config,tags,enabled_claude,enabled_codex) VALUES (?,?,?,?,?,?)", ("ff", "ff", '{"type":"stdio","command":"C:/old/stale/ffr.exe","args":["mcp"]}', "[]", 1, 0))
+    con.commit()
+    con.close()
+    install_ps1 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "install.ps1")
+    inst_env = dict(os.environ)
+    inst_env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + inst_env.get("PATH", "")
+
+    def _install(inst_dir):
+        return subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
+                               "-Exe", EXE, "-InstallDir", inst_dir, "-ClaudeConfig", iclaude,
+                               "-CodexConfig", icodex, "-SkipPath", "-CcSwitchDb", iccdb],
+                              capture_output=True, text=True, timeout=120, env=inst_env)
+
+    def _codex_ff_block(txt):
+        mm = re.search(r"(?ms)^[ \t]*\[mcp_servers\.ff\][ \t]*\r?\n.*?(?=^[ \t]*\[|\Z)", txt)
+        return mm.group(0) if mm else ""
+
+    def _db_rows():
+        cc = sqlite3.connect(iccdb)
+        rf = cc.execute("SELECT server_config, enabled_claude, enabled_codex FROM mcp_servers WHERE id='ff'").fetchone()
+        ro = cc.execute("SELECT server_config, enabled_codex FROM mcp_servers WHERE id='other'").fetchone()
+        cc.close()
+        return rf, ro
+
+    i1 = os.path.join(inst_root, "inst1")
+    p1 = _install(i1)
+    d1 = os.path.join(i1, "ffr.exe")
+    d1f = d1.replace("\\", "/")
+    try:
+        c1 = json.load(open(iclaude, encoding="utf-8"))
+    except Exception:
+        c1 = {}
+    cx1 = open(icodex, encoding="utf-8").read() if os.path.exists(icodex) else ""
+    check("install.ps1 registers Claude config and verifies",
+          p1.returncode == 0 and c1.get("mcpServers", {}).get("ff", {}).get("command") == d1
+          and c1.get("mcpServers", {}).get("other", {}).get("command") == "keep-me" and c1.get("theme") == "dark",
+          (p1.returncode, p1.stdout[-200:], p1.stderr[-200:]))
+    ff_blk = _codex_ff_block(cx1)
+    check("install.ps1 converges stale Codex [mcp_servers.ff]",
+          ('command = "%s"' % d1f) in ff_blk and "C:/old/stale/ffr.exe" not in cx1
+          and "[mcp_servers.other]" in cx1 and 'command = "keep-me"' in cx1
+          and "[profiles.dev]" in cx1 and "x = 1" in cx1, cx1[:400])
+    check("install.ps1 backs up replaced configs",
+          any(x.startswith("claude.json.bak-") for x in os.listdir(inst_root))
+          and any(x.startswith("codex.toml.bak-") for x in os.listdir(inst_root)),
+          os.listdir(inst_root))
+    r1 = o1 = None
+    sc1 = {}
+    try:
+        r1, o1 = _db_rows()
+        sc1 = json.loads(r1[0]) if r1 else {}
+    except Exception:
+        pass
+    check("install.ps1 CC Switch upsert (path, enabled_codex=1, flags preserved)",
+          sc1.get("command") == d1 and sc1.get("args") == ["mcp"] and sc1.get("type") == "stdio"
+          and r1 is not None and bool(r1[2]) and bool(r1[1])
+          and o1 is not None and o1[0] == '{"type":"stdio","command":"keep-me"}' and bool(o1[1]),
+          (r1, o1))
+
+    i2 = os.path.join(inst_root, "inst2")
+    p2 = _install(i2)
+    d2 = os.path.join(i2, "ffr.exe")
+    d2f = d2.replace("\\", "/")
+    try:
+        c2 = json.load(open(iclaude, encoding="utf-8"))
+    except Exception:
+        c2 = {}
+    cx2 = open(icodex, encoding="utf-8").read() if os.path.exists(icodex) else ""
+    ff_blk2 = _codex_ff_block(cx2)
+    r2 = None
+    sc2 = {}
+    try:
+        r2, _ = _db_rows()
+        sc2 = json.loads(r2[0]) if r2 else {}
+    except Exception:
+        pass
+    check("install.ps1 re-run converges Codex/Claude/CC Switch to new dir",
+          p2.returncode == 0 and ('command = "%s"' % d2f) in ff_blk2 and (d1f not in cx2)
+          and c2.get("mcpServers", {}).get("ff", {}).get("command") == d2 and sc2.get("command") == d2,
+          (p2.returncode, cx2[:200], c2.get("mcpServers", {}).get("ff")))
 
     # ---------- FFI smoke ----------
     rc, out, err = run_cli(["sysinfo", "--json"])

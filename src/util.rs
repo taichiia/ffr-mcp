@@ -153,12 +153,130 @@ pub fn human(n: u64) -> String {
     format!("{:.1}EB", x)
 }
 
-pub fn tstr(secs: i64) -> String {
-    use chrono::{Local, TimeZone};
-    match Local.timestamp_opt(secs, 0).single() {
-        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-        None => "-".to_string(),
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn FileTimeToSystemTime(lpFileTime: *const FileTime, lpSystemTime: *mut SystemTime) -> i32;
+    fn SystemTimeToFileTime(lpSystemTime: *const SystemTime, lpFileTime: *mut FileTime) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(
+        lpTimeZone: *const std::ffi::c_void,
+        lpUniversalTime: *const SystemTime,
+        lpLocalTime: *mut SystemTime,
+    ) -> i32;
+    fn TzSpecificLocalTimeToSystemTime(
+        lpTimeZone: *const std::ffi::c_void,
+        lpLocalTime: *const SystemTime,
+        lpUniversalTime: *mut SystemTime,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn unix_to_filetime(secs: i64) -> Option<FileTime> {
+    let ticks = (secs as i128 + 11_644_473_600i128) * 10_000_000i128;
+    if ticks < 0 || ticks > u64::MAX as i128 {
+        return None;
     }
+    let v = ticks as u64;
+    Some(FileTime {
+        low: (v & 0xffff_ffff) as u32,
+        high: (v >> 32) as u32,
+    })
+}
+
+/// Local wall-clock text for a Unix timestamp, e.g. "2026-12-26 17:00:00".
+/// Uses the Win32 time-zone APIs so DST rules match the system (no chrono dep).
+#[cfg(windows)]
+pub fn tstr(secs: i64) -> String {
+    let Some(ft) = unix_to_filetime(secs) else {
+        return "-".to_string();
+    };
+    unsafe {
+        let mut utc = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            ms: 0,
+        };
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 {
+            return "-".to_string();
+        }
+        let mut loc = utc;
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut loc) == 0 {
+            return "-".to_string();
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            loc.year, loc.month, loc.day, loc.hour, loc.minute, loc.second
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+#[cfg(not(windows))]
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    ((y + if m <= 2 { 1 } else { 0 }) as i32, m, d)
+}
+
+/// Non-Windows fallback: format the timestamp as UTC.
+#[cfg(not(windows))]
+pub fn tstr(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, mo, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        y,
+        mo,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 /// Python time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()) for "now".
@@ -182,20 +300,128 @@ pub fn now_f() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn is_leap(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parse "YYYY-MM-DD" or "YYYY-MM-DD HH:MM[:SS]" into (y, mo, d, h, mi, s).
+fn parse_fields(t: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    let (date, time) = match t.split_once(' ') {
+        Some((d, tm)) => (d, Some(tm)),
+        None => (t, None),
+    };
+    let db = date.as_bytes();
+    if db.len() != 10 || db[4] != b'-' || db[7] != b'-' {
+        return None;
+    }
+    if !date
+        .char_indices()
+        .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let y: i32 = date[0..4].parse().ok()?;
+    let mo: u32 = date[5..7].parse().ok()?;
+    let d: u32 = date[8..10].parse().ok()?;
+    if !(1..=12).contains(&mo) || d == 0 || d > days_in_month(y, mo) {
+        return None;
+    }
+    let (h, mi, s) = match time {
+        None => (0, 0, 0),
+        Some(tm) => {
+            let parts: Vec<&str> = tm.split(':').collect();
+            if parts.len() != 2 && parts.len() != 3 {
+                return None;
+            }
+            if parts
+                .iter()
+                .any(|p| p.is_empty() || p.len() > 2 || !p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
+            let h: u32 = parts[0].parse().ok()?;
+            let mi: u32 = parts[1].parse().ok()?;
+            let s: u32 = if parts.len() == 3 {
+                parts[2].parse().ok()?
+            } else {
+                0
+            };
+            if h > 23 || mi > 59 || s > 59 {
+                return None;
+            }
+            (h, mi, s)
+        }
+    };
+    Some((y, mo, d, h, mi, s))
+}
+
+/// Convert a local wall-clock date/time to Unix seconds using the system time zone.
+#[cfg(windows)]
+fn local_epoch(f: (i32, u32, u32, u32, u32, u32)) -> Option<i64> {
+    let (y, mo, d, h, mi, s) = f;
+    if !(1601..=9999).contains(&y) {
+        return None;
+    }
+    let st = SystemTime {
+        year: y as u16,
+        month: mo as u16,
+        day_of_week: 0,
+        day: d as u16,
+        hour: h as u16,
+        minute: mi as u16,
+        second: s as u16,
+        ms: 0,
+    };
+    unsafe {
+        let mut utc = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            ms: 0,
+        };
+        if TzSpecificLocalTimeToSystemTime(std::ptr::null(), &st, &mut utc) == 0 {
+            return None;
+        }
+        let mut ft = FileTime { low: 0, high: 0 };
+        if SystemTimeToFileTime(&utc, &mut ft) == 0 {
+            return None;
+        }
+        let ticks = ((ft.high as u64) << 32) | ft.low as u64;
+        let secs = ticks as i128 / 10_000_000i128 - 11_644_473_600i128;
+        Some(secs as i64)
+    }
+}
+
+#[cfg(not(windows))]
+fn local_epoch(f: (i32, u32, u32, u32, u32, u32)) -> Option<i64> {
+    let (y, mo, d, h, mi, s) = f;
+    Some(days_from_civil(y, mo, d) * 86400 + h as i64 * 3600 + mi as i64 * 60 + s as i64)
+}
+
 pub fn parse_since(s: &str) -> Result<f64, String> {
-    use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
     let t = s.trim();
-    let ndt: Option<NaiveDateTime> = NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .or_else(|| NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M").ok())
-        .or_else(|| {
-            NaiveDate::parse_from_str(t, "%Y-%m-%d")
-                .ok()
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-        });
-    if let Some(n) = ndt {
-        if let Some(dt) = Local.from_local_datetime(&n).earliest() {
-            return Ok(dt.timestamp() as f64);
+    if let Some(f) = parse_fields(t) {
+        if let Some(secs) = local_epoch(f) {
+            return Ok(secs as f64);
         }
     }
     Err(format!(

@@ -275,6 +275,7 @@ fn run_captured(
         None
     };
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut status_code: Option<i32> = None;
     loop {
         match child.try_wait() {
@@ -289,6 +290,11 @@ fn run_captured(
                         timed_out = true;
                         break;
                     }
+                }
+                if crate::mcp::cancel_requested() {
+                    kill_tree(job.as_ref(), job_ok, &mut child);
+                    cancelled = true;
+                    break;
                 }
                 thread::sleep(Duration::from_millis(2));
             }
@@ -336,7 +342,9 @@ fn run_captured(
         let _ = h.join();
     }
     let ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-    let exit = if timed_out {
+    let exit = if cancelled {
+        130
+    } else if timed_out {
         124
     } else {
         status_code.unwrap_or(-1)
@@ -717,7 +725,9 @@ mod imp_elevate {
             if r == 0 {
                 break;
             }
-            if timeout.is_finite() && timeout > 0.0 && t0.elapsed().as_secs_f64() > timeout {
+            if crate::mcp::cancel_requested()
+                || (timeout.is_finite() && timeout > 0.0 && t0.elapsed().as_secs_f64() > timeout)
+            {
                 timed_out = true;
                 if job_ok {
                     if let Some(j) = &job {

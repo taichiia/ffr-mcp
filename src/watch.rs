@@ -112,13 +112,22 @@ mod imp {
         }
         let finished = Arc::new(AtomicBool::new(false));
         let fin2 = finished.clone();
+        let cancel = crate::mcp::current_cancel();
         let hh = h as usize;
+        let wait_secs = if seconds > 0.0 { seconds } else { 0.0 };
         thread::spawn(move || {
-            thread::sleep(Duration::from_secs_f64(if seconds > 0.0 {
-                seconds
-            } else {
-                0.0
-            }));
+            let dl = Instant::now() + Duration::from_secs_f64(wait_secs);
+            // Sleep in short slices so an MCP cancellation ends the watch promptly.
+            while !fin2.load(Ordering::Relaxed) && Instant::now() < dl {
+                if cancel
+                    .as_ref()
+                    .map(|c| c.load(Ordering::Relaxed))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
             while !fin2.load(Ordering::Relaxed) {
                 unsafe {
                     w::CancelIoEx(hh as w::HANDLE, std::ptr::null_mut());

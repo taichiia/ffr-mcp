@@ -47,11 +47,11 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 1. 需要时用 cargo 构建 `ffr.exe`（或复用已有二进制/已安装副本），
 2. 安装到 `%LOCALAPPDATA%\Programs\ffr\ffr.exe` 并把该目录加进用户 PATH，
-3. 把 `ff` MCP 服务器注册进 Claude Desktop 的 `claude_desktop_config.json` 和 Codex 的 `~/.codex/config.toml`（已有文件先备份为 `*.bak-<时间戳>`；其它 MCP 服务器不动）。
+3. 把 `ff` MCP 服务器注册进 Claude Desktop 的 `claude_desktop_config.json`、Codex 的 `~/.codex/config.toml`，并在 Python + CC Switch 可用时写入 CC Switch 的 `mcp_servers` 表（`enabled_codex = 1`）；写入后会重新读取校验，已有的 `[mcp_servers.ff]` 块会就地更新为当前路径（已有配置文件先备份为 `*.bak-<时间戳>`；其它 MCP 服务器和 CC Switch 行不动）。
 
-完成后重启 Claude Desktop / Codex 即可加载。
+完成后重启 Claude Desktop / Codex / CC Switch 即可加载。
 
-参数：`-Exe <路径>`（用指定二进制）、`-NoBuild`、`-SkipClaude`、`-SkipCodex`、`-SkipPath`、`-InstallDir <目录>`、`-ClaudeConfig <文件>`、`-CodexConfig <文件>`。
+参数：`-Exe <路径>`（用指定二进制）、`-NoBuild`、`-SkipClaude`、`-SkipCodex`、`-SkipCcSwitch`、`-SkipPath`、`-InstallDir <目录>`、`-ClaudeConfig <文件>`、`-CodexConfig <文件>`、`-CcSwitchDb <文件>`。
 
 ### 部署提示词（直接发给你的 AI）
 
@@ -64,17 +64,18 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
    （若找不到 cargo，安装 Rust（https://rustup.rs）和 VS Build Tools）。
 3. 运行：powershell -ExecutionPolicy Bypass -File .\install.ps1
    它会装到 %LOCALAPPDATA%\Programs\ffr\ffr.exe、加入 PATH，并把 "ff" 服务器合并进
-   Claude Desktop 的 claude_desktop_config.json 与 ~\.codex\config.toml
-   （已有文件先备份；不要删除或改动其它 MCP 服务器）。
+   Claude Desktop 的 claude_desktop_config.json、~\.codex\config.toml 以及 CC Switch 的
+   mcp_servers 表（已有配置先备份；已有的 [mcp_servers.ff] 块会更新为新路径；不要删除或改动其它 MCP 服务器）。
 4. 验证安装输出显示 "ffr 3.3-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
-   并且配置里出现 mcpServers.ff / [mcp_servers.ff]，command 指向 …\ffr.exe、args 为 ["mcp"]。
-5. 完成后提醒我完全退出并重启 Claude Desktop / Codex，然后确认 ff MCP 已连接且有 36 个工具
+   并且配置里出现 mcpServers.ff / [mcp_servers.ff]，command 指向 …\ffr.exe、args 为 ["mcp"]
+   （CC Switch 中 ff 也已对 Codex 启用）。
+5. 完成后提醒我完全退出并重启 Claude Desktop / Codex / CC Switch，然后确认 ff MCP 已连接且有 36 个工具
    （随便 ls 一个目录即可验证）。
 ```
 
 ## 作为 MCP 服务器使用
 
-`ffr.exe mcp` 通过 stdio 说 MCP（换行分隔的 JSON-RPC 2.0）。`initialize` 在支持的协议版本中协商（`2026-07-28`、`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`；其它一律回 `2025-03-26`）。工具经 `tools/list` / `tools/call` 提供。
+`ffr.exe mcp` 通过 stdio 说 MCP（换行分隔的 JSON-RPC 2.0）。`initialize` 在支持的协议版本中协商（`2026-07-28`、`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`；其它一律回 `2025-03-26`）。工具经 `tools/list` / `tools/call` 提供。stdin 每行上限 1 MiB（超长行返回 `-32600` 错误且服务器继续运行）；单次工具结果文本上限 2 MiB（超限截断并附明确截断标记）；`batch` 最多 32 个调用并共享同一 2 MiB 预算。`tools/call` 在工作线程执行（最多 8 个并发），所以 `ping` / `tools/list` 始终可响应；`notifications/cancelled` 会中止正在运行的 `watch` 或 `run`（并抑制其响应）。
 
 Claude Desktop（`claude_desktop_config.json`）：
 
@@ -152,7 +153,7 @@ ffr tools
 | `big` | 树上最大的文件（可加 `hours` 只看近期）。 |
 | `recent` | 最近 N 小时 / 某日期以来修改的文件。 |
 | `find` | 按名字 glob / 大小 / 年龄找文件或目录；`detail` 返回 stat 行。 |
-| `grep` | 文件内容正则/字面量搜索 → `path:line:text`。`ignore_case`、`files_only`、`max`、`binary`（字节偏移+可读片段）、`max_file_size_mb`（0=不限；>32 MB 流式扫）。 |
+| `grep` | 文件内容正则/字面量搜索 → `path:line:text`。`ignore_case`、`files_only`、`max`、`binary`（字节偏移+可读片段）、`max_file_size_mb`（0=不限；>32 MB 文本按行流式，>32 MB 二进制+正则在 `max_file_size_mb` 范围内整文件扫描；不使用 mmap）。 |
 | `read` | 按行读文件：`head` / `tail`（大文件 seek 尾读）/ `start`+`lines` / `all`；`number` 加行号。 |
 | `index` | 一次扫描写入 SQLite 快照（`db`）；`exclude` 按目录名 glob 剪枝（可重复）。 |
 | `diff` | 对比两个索引快照：新增/删除/变大/变小。 |
@@ -195,6 +196,8 @@ ffr tools
 - **MCP 模式下 `write stdin=true` 与 `run stdin="-"` 会被拒绝** —— 主机 stdin 就是 JSON-RPC 通道。（CLI 下两者可用。）
 - 对承载当前 MCP 会话的应用执行 `restart`（例如 `claude`）会断开该会话的连接；重启已先排程，所以 `wait` 秒后应用会自己回来。
 - `run --elevate` 会触发 UAC 弹窗；不带它时一切按调用者的完整性级别运行。
+- MCP stdio 限制：请求行 ≤ 1 MiB、结果文本 ≤ 2 MiB（附截断标记）、`batch` ≤ 32 个调用（共享 2 MiB 预算）、`tools/call` 并发 ≤ 8；`notifications/cancelled` 可中止运行中的 `watch`/`run`。
+- `grep` 不使用 mmap（流式/直接读取），日志被其它进程轮转或截断时不会触发 `EXCEPTION_IN_PAGE_ERROR` 拖垮服务器。
 
 ## 测试
 
@@ -202,7 +205,7 @@ ffr tools
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-50 项检查：MCP 协议协商 / 工具 schema / stdin 防护，文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持与 grep 边界/空模式回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。需要 Windows 桌面会话，不需要管理员。
+69 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、异步 `watch`、`watch`/`run` 的 `notifications/cancelled` 取消、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式与 >32 MB 二进制跨块回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 配置收敛与 CC Switch 写入，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。需要 Windows 桌面会话，不需要管理员。
 
 ## 关键词 / Topics
 
