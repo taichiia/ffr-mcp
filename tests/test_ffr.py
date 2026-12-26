@@ -29,6 +29,9 @@ RESULTS = []
 def check(name, cond, detail=""):
     RESULTS.append((name, bool(cond), detail))
     print(("PASS " if cond else "FAIL ") + name + ((" :: " + str(detail)[:200]) if detail and not cond else ""))
+    if not cond and os.environ.get("GITHUB_ACTIONS"):
+        msg = (name + ((" :: " + str(detail)[:240]) if detail else "")).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print("::error title=test failed::" + msg)
 
 
 def run_cli(args, timeout=30, stdin=None):
