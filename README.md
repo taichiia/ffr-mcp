@@ -8,7 +8,7 @@
 - **CLI** with the same commands — `ffr.exe grep ERROR C:\logs --ignore-case`.
 - **One-shot caller** — `ffr.exe call TOOL '{json}'`.
 
-Everything is native Windows API (no Python/Electron runtime). It is a Rust rewrite of the `ff` Python tool.
+Everything is native Windows API (no Python/Electron runtime). 
 
 ## Why ffr
 
