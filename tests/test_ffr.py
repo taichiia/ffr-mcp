@@ -329,6 +329,19 @@ def main():
           rc == 0 and len(out) <= 2 * 1024 * 1024 + 1 and cdoc.get("truncated") is True
           and len(cdoc.get("results", [])) == 3 and all(r.get("truncated") is True for r in cdoc.get("results", [])),
           (rc, len(out), out[-120:], err[:100]))
+    evil_calls = [{"tool": "read", "args": {"path": capf}}] + [{"tool": "\x00" * 128, "args": {}} for _ in range(31)]
+    etext, eerr_flag = m.tool("batch", {"calls": evil_calls}, timeout=30)
+    edoc = {}
+    try:
+        edoc = json.loads(etext)
+    except Exception:
+        pass
+    eres = edoc.get("results", []) if isinstance(edoc, dict) else []
+    check("mcp batch escaped tool names stay within JSON limit",
+          len(etext.encode("utf-8")) <= 2 * 1024 * 1024 and isinstance(edoc, dict)
+          and len(eres) == 32 and all("\x00" not in str(r.get("tool", "")) for r in eres)
+          and edoc.get("truncated") is True,
+          (len(etext.encode("utf-8")), len(eres), [r.get("tool", "")[:20] for r in eres[:2]]))
 
     m.rid += 1
     wid = m.rid
@@ -436,6 +449,18 @@ def main():
     alive = m.req("ping", timeout=5) is not None
     m.close()
     check("mcp grep unlimited binary regex rejected, server alive", is_err and "max_file_size_mb=0" in text and alive, (is_err, text[:160]))
+    rc1, _, err1 = run_cli(["grep", "A{3000}", bb, "--binary", "--max-file-size", "1e308"], timeout=15)
+    rc2, _, err2 = run_cli(["grep", "A{3000}", bb, "--binary", "--max-file-size", "inf"], timeout=15)
+    check("grep max-file-size huge/non-finite rejected",
+          rc1 == 1 and rc2 == 1 and b"256" in err1 and b"256" in err2,
+          (rc1, err1[:120], rc2, err2[:120]))
+    m = Mcp()
+    m.init("2025-03-26")
+    text, is_err = m.tool("grep", {"pattern": "A{3000}", "path": bb, "binary": True, "max_file_size_mb": 1e308}, timeout=10)
+    alive2 = m.req("ping", timeout=5) is not None
+    m.close()
+    check("mcp grep huge max_file_size_mb rejected, server alive",
+          is_err and "256" in text and alive2, (is_err, text[:160]))
 
     ep = os.path.join(TMP, "empty-pat.txt")
     open(ep, "wb").write(b"abc\n")
@@ -527,6 +552,76 @@ def main():
         subprocess.run(["taskkill", "/IM", "ffrorphan.exe", "/F"], capture_output=True)
     check("mcp EOF exits promptly", was_running and rc_eof == 0 and eof_el < 5.0, (was_running, rc_eof, round(eof_el, 2)))
     check("mcp EOF cancels run child (no orphan)", was_running and not still_running, (was_running, still_running))
+
+    # ---------- MCP EOF cancels a hanging fetch (curl killed, no shutdown hang) ----------
+    import socket
+    hold = threading.Event()
+    client_gone = threading.Event()
+    hs = socket.socket()
+    hs.bind(("127.0.0.1", 0))
+    hs.listen(5)
+    hport = hs.getsockname()[1]
+
+    def _hang_http():
+        c = None
+        try:
+            hs.settimeout(0.2)
+            end = time.time() + 8.0
+            while not hold.is_set() and time.time() < end and c is None:
+                try:
+                    c, _ = hs.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+            if c is not None:
+                try:
+                    c.settimeout(0.5)
+                    c.recv(4096)
+                except Exception:
+                    pass
+                c.settimeout(0.1)
+                dl = time.time() + 5.0
+                while not hold.is_set() and time.time() < dl:
+                    try:
+                        d = c.recv(4096)
+                        if d == b"":
+                            client_gone.set()
+                            break
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        client_gone.set()
+                        break
+        finally:
+            try:
+                if c is not None:
+                    c.close()
+            except Exception:
+                pass
+            try:
+                hs.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=_hang_http, daemon=True).start()
+    mh = Mcp()
+    mh.init("2025-03-26")
+    mh.send({"jsonrpc": "2.0", "id": 88002, "method": "tools/call",
+             "params": {"name": "fetch", "arguments": {"url": "http://127.0.0.1:%d/hang" % hport, "timeout": 0}}})
+    time.sleep(0.6)
+    t0 = time.time()
+    mh.p.stdin.close()
+    try:
+        rc_h = mh.p.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        rc_h = None
+        mh.p.kill()
+    hang_el = time.time() - t0
+    gone = client_gone.wait(2.0)
+    hold.set()
+    check("mcp EOF cancels hanging fetch",
+          rc_h == 0 and hang_el < 2.5 and gone, (rc_h, round(hang_el, 2), gone))
 
     # ---------- time formatting + --since parsing (Win32 tz, no chrono) ----------
     tdir = os.path.join(TMP, "tfmt")

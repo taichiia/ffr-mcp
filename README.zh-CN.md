@@ -77,7 +77,7 @@ Codex / CC Switch 步骤需要 Python 3.11+（含 `sqlite3` 与 `tomllib`）。
 
 ## 作为 MCP 服务器使用
 
-`ffr.exe mcp` 通过 stdio 说 MCP（换行分隔的 JSON-RPC 2.0）。`initialize` 在支持的协议版本中协商（`2026-07-28`、`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`；其它一律回 `2025-03-26`）。工具经 `tools/list` / `tools/call` 提供。stdin 每行上限 1 MiB（超长行返回 `-32600` 错误且服务器继续运行）；单次工具结果文本上限 2 MiB（超限截断并附明确截断标记）；`batch` 最多 32 个调用并共享同一 2 MiB 预算。`tools/call` 在工作线程执行（最多 8 个并发），所以 `ping` / `tools/list` 始终可响应；`notifications/cancelled` 会中止正在运行的 `watch` 或 `run`（并抑制其响应）。stdin EOF 时服务器会取消全部在途调用并等待清理完成后再退出。`batch` 的截断发生在各条目的 `text` 字段内，并附显式 `truncated` 布尔值（条目级与顶层），因此批量响应始终是 2 MiB 内的合法 JSON。
+`ffr.exe mcp` 通过 stdio 说 MCP（换行分隔的 JSON-RPC 2.0）。`initialize` 在支持的协议版本中协商（`2026-07-28`、`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`；其它一律回 `2025-03-26`）。工具经 `tools/list` / `tools/call` 提供。stdin 每行上限 1 MiB（超长行返回 `-32600` 错误且服务器继续运行）；单次工具结果文本上限 2 MiB（超限截断并附明确截断标记）；`batch` 最多 32 个调用并共享同一 2 MiB 预算。`tools/call` 在工作线程执行（最多 8 个并发），所以 `ping` / `tools/list` 始终可响应；`notifications/cancelled` 会中止正在运行的 `watch`、`run` 或 `fetch`（fetch 的 curl job 会被终止）并抑制其响应。stdin EOF 时服务器会取消全部在途调用，最多等待 1 秒清理后退出（Job Object 配置 `KILL_ON_JOB_CLOSE`，子进程树随进程退出而被杀掉）。`batch` 的截断发生在各条目的 `text` 字段内，并附显式 `truncated` 布尔值（条目级与顶层）；尾部预留按剩余条目实际序列化长度计算，工具名中的控制字符替换为 `.` 并裁剪长度，因此批量响应始终是 2 MiB 内的合法 JSON。
 
 Claude Desktop（`claude_desktop_config.json`）：
 
@@ -155,7 +155,7 @@ ffr tools
 | `big` | 树上最大的文件（可加 `hours` 只看近期）。 |
 | `recent` | 最近 N 小时 / 某日期以来修改的文件。 |
 | `find` | 按名字 glob / 大小 / 年龄找文件或目录；`detail` 返回 stat 行。 |
-| `grep` | 文件内容正则/字面量搜索 → `path:line:text`。`ignore_case`、`files_only`、`max`、`binary`（字节偏移+可读片段）、`max_file_size_mb`（0=不限；>32 MB 文本按行流式，>32 MB 二进制+正则在有限的 `max_file_size_mb` 内整文件扫描；二进制+正则不支持不限模式；读取有上限并复核实际字节数；不使用 mmap）。 |
+| `grep` | 文件内容正则/字面量搜索 → `path:line:text`。`ignore_case`、`files_only`、`max`、`binary`（字节偏移+可读片段）、`max_file_size_mb`（默认 64；必须为 0=不限或不超过 256 MiB 的有限值，非有限/超 256 直接报错；>32 MB 文本按行流式，>32 MB 二进制+正则在有限上限内整文件扫描；二进制+正则不支持不限模式；读取有上限并复核实际字节数；不使用 mmap）。 |
 | `read` | 按行读文件：`head` / `tail`（大文件 seek 尾读）/ `start`+`lines` / `all`；`number` 加行号。 |
 | `index` | 一次扫描写入 SQLite 快照（`db`）；`exclude` 按目录名 glob 剪枝（可重复）。 |
 | `diff` | 对比两个索引快照：新增/删除/变大/变小。 |
@@ -200,7 +200,7 @@ ffr tools
 - `run --elevate` 会触发 UAC 弹窗；不带它时一切按调用者的完整性级别运行。
 - MCP stdio 限制：请求行 ≤ 1 MiB、结果文本 ≤ 2 MiB（附截断标记）、`batch` ≤ 32 个调用（共享 2 MiB 预算）、`tools/call` 并发 ≤ 8；`notifications/cancelled` 可中止运行中的 `watch`/`run`。
 - `grep` 不使用 mmap（流式/直接读取），日志被其它进程轮转或截断时不会触发 `EXCEPTION_IN_PAGE_ERROR` 拖垮服务器。
-- `run` 的 Job Object 配置了 `KILL_ON_JOB_CLOSE`；关闭 MCP stdin 会取消在途工具并等待 worker 清理，不会留下孤儿子进程。
+- `run` 与 `fetch` 的子进程都放进配置了 `KILL_ON_JOB_CLOSE` 的 Job Object；fetch 的 curl 在取消时被终止；关闭 MCP stdin 会取消在途工具并最多等待 1 秒，随后直接退出（Job 句柄关闭即杀掉子进程树），卡住的工具不会无限阻塞关停，也不会留下孤儿子进程。
 - `install.ps1` 不对 TOML 做正则替换：`install_helper.py` 跳过字符串/注释识别真正的顶层表，只替换 `[mcp_servers.ff]` 表，重解析并比对其它配置未变后原子写入。默认缺少 CC Switch 数据库、Python 3.11+ 或 `enabled_codex` 列会失败；只有 `-SkipCcSwitch` 明确跳过。
 
 ## 测试
@@ -209,7 +209,7 @@ ffr tools
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-78 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、异步 `watch`、`watch`/`run` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块与不限模式拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛与 CC Switch 写入/默认失败校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。需要 Windows 桌面会话，不需要管理员。
+82 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、转义工具名的批量预算、异步 `watch`、`watch`/`run` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程或挂起的 `fetch`、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块、不限模式与超大/非有限上限拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛与 CC Switch 写入/默认失败校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。需要 Windows 桌面会话，不需要管理员。
 
 ## 关键词 / Topics
 

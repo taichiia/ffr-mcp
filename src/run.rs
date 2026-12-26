@@ -15,10 +15,14 @@ const OUT_CAP: i64 = 196_608; // 192 KiB default capture cap per stream
 // TerminateJobObject kills the whole tree, including grandchildren that keep
 // stdout/stderr open after the direct child exits.
 #[cfg(windows)]
-mod winjob {
+pub(crate) mod winjob {
     use std::ffi::c_void;
 
     pub struct Job(*mut c_void);
+
+    // The job handle is thread-safe to terminate; Drop closes it once (Arc).
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
 
     #[repr(C)]
     struct BasicLimitInformation {
@@ -122,7 +126,7 @@ mod winjob {
 }
 
 #[cfg(not(windows))]
-mod winjob {
+pub(crate) mod winjob {
     pub struct Job;
     impl Job {
         pub fn new() -> Option<Job> {

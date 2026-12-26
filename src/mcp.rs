@@ -120,18 +120,27 @@ fn batch_doc(results: Vec<Value>, truncated: bool) -> Value {
     ])
 }
 
-/// Keep echoed tool names small so a malformed batch cannot blow the JSON
-/// budget with one item's `tool` field alone.
+/// Keep echoed tool names safe and small: control characters become '.', and
+/// the JSON-escaped content is capped at 128 bytes, so a malformed tool name
+/// cannot blow the batch JSON budget (escape expansion) or leak control bytes.
 fn clip_tool_name(tool: &str) -> String {
-    const MAX_TOOL_NAME: usize = 128;
-    if tool.len() <= MAX_TOOL_NAME {
-        return tool.to_string();
+    const MAX_JSON_CONTENT: usize = 128;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in tool.chars() {
+        let c = if ch.is_control() { '.' } else { ch };
+        let cost = match c {
+            '"' | '\\' => 2,
+            _ => c.len_utf8(),
+        };
+        if used + cost > MAX_JSON_CONTENT {
+            out.push_str("...");
+            break;
+        }
+        out.push(c);
+        used += cost;
     }
-    let mut cut = MAX_TOOL_NAME;
-    while cut > 0 && !tool.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}...", &tool[..cut])
+    out
 }
 
 /// Fit a batch item's text into `avail` serialized bytes. Returns the (possibly
@@ -740,8 +749,19 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
     // Serialized-size budget: every item is fitted inside the JSON envelope so
     // the final document stays valid JSON and <= MAX_RESULT_BYTES. Truncation is
     // reported with explicit `truncated` booleans (per item and top level).
-    const BATCH_ITEM_RESERVE: usize = 512;
+    // Reserve the actual worst-case serialized size of every remaining item
+    // (longest code, ok=false, empty text) so escaping/tool-name lengths cannot
+    // under-reserve and push the document over the limit.
     let n = calls.len();
+    let tool_names: Vec<String> = calls
+        .iter()
+        .map(|c| clip_tool_name(c.get("tool").and_then(|v| v.as_str()).unwrap_or("")))
+        .collect();
+    let mut suffix = vec![0usize; n + 1];
+    for k in (0..n).rev() {
+        let min_len = batch_item_len(&tool_names[k], false, i32::MIN, "", false);
+        suffix[k] = suffix[k + 1] + 2 + min_len;
+    }
     let doc_overhead = py_json(&batch_doc(Vec::new(), false)).len();
     let mut results: Vec<Value> = Vec::with_capacity(n);
     let mut any_err = false;
@@ -749,7 +769,7 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
     let mut used = doc_overhead;
     for (i, c) in calls.iter().enumerate() {
         let tool = c.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-        let tool_s = clip_tool_name(tool);
+        let tool_s = &tool_names[i];
         let args = c
             .get("args")
             .or_else(|| c.get("arguments"))
@@ -765,16 +785,15 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
         }
         let ok = !is_err;
         let sep = if results.is_empty() { 0 } else { 2 }; // ", " separator
-        let remaining_after = n - i - 1;
-        let reserve_tail = remaining_after * (2 + BATCH_ITEM_RESERVE);
+        let reserve_tail = suffix[i + 1];
         let avail = MAX_RESULT_BYTES.saturating_sub(used + sep + reserve_tail);
-        let (fitted, truncated) = fit_batch_text(&tool_s, ok, code, &text, avail);
+        let (fitted, truncated) = fit_batch_text(tool_s, ok, code, &text, avail);
         if truncated {
             any_truncated = true;
         }
-        let item_len = batch_item_len(&tool_s, ok, code, &fitted, truncated);
+        let item_len = batch_item_len(tool_s, ok, code, &fitted, truncated);
         used += sep + item_len;
-        results.push(batch_item(&tool_s, ok, code, &fitted, truncated));
+        results.push(batch_item(tool_s, ok, code, &fitted, truncated));
     }
     let v = batch_doc(results, any_truncated);
     let out = py_json(&v);
@@ -1187,13 +1206,22 @@ pub fn run_mcp_server() -> i32 {
         }
     }
     // stdin closed (or a read error): cancel every in-flight tool call and wait
-    // for the workers to clean up (run kills its job tree, watch cancels I/O)
-    // before the process exits, so no child process is left orphaned.
+    // briefly for the workers to clean up (run kills its job tree, watch cancels
+    // I/O, fetch kills curl). A tool that ignores cancellation must not hang the
+    // shutdown: after a short grace, exit anyway; Job objects use
+    // KILL_ON_JOB_CLOSE so their child trees die with the process.
     {
         let map = inflight.lock().unwrap();
         for tok in map.values() {
             tok.store(true, Ordering::Relaxed);
         }
+    }
+    let grace = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+    while !workers.iter().all(|h| h.is_finished()) {
+        if std::time::Instant::now() >= grace {
+            std::process::exit(0);
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
     }
     for h in workers {
         let _ = h.join();

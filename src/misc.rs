@@ -1,6 +1,9 @@
 // misc.rs — ff open / fetch / schedule (host-side conveniences).
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::util::{Args, CmdResult, Ctx};
 
@@ -115,6 +118,29 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
         let mut child = c
             .spawn()
             .map_err(|e| format!("ff fetch: cannot run {}: {}", curl, e))?;
+        // Put curl in a Job Object (KILL_ON_JOB_CLOSE) and terminate it on MCP
+        // cancellation: a server that accepts the connection and never responds
+        // with timeout=0 must not hold an EOF shutdown (or an abort) open.
+        let job = crate::run::winjob::Job::new().map(|j| {
+            j.assign_child(&child);
+            Arc::new(j)
+        });
+        let finished = Arc::new(AtomicBool::new(false));
+        let watcher = match (crate::mcp::current_cancel(), job.clone()) {
+            (Some(tok), Some(j)) => {
+                let fin = finished.clone();
+                Some(std::thread::spawn(move || {
+                    while !fin.load(Ordering::Relaxed) {
+                        if tok.load(Ordering::Relaxed) {
+                            j.terminate();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }))
+            }
+            _ => None,
+        };
         let mut se = match child.stderr.take() {
             Some(s) => s,
             None => return Err("ff fetch: no stderr pipe".to_string()),
@@ -138,9 +164,13 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
         if let Some(mut so) = child.stdout.take() {
             let _ = std::io::copy(&mut so, &mut *cx.out);
         }
-        let st = child
-            .wait()
-            .map_err(|e| format!("ff fetch: cannot wait for {}: {}", curl, e))?;
+        let wait_res = child.wait();
+        finished.store(true, Ordering::Relaxed);
+        if let Some(w) = watcher {
+            let _ = w.join();
+        }
+        drop(job);
+        let st = wait_res.map_err(|e| format!("ff fetch: cannot wait for {}: {}", curl, e))?;
         let se_bytes = rt.join().unwrap_or_default();
         let _ = cx.err.write_all(&se_bytes);
         Ok(st.code().unwrap_or(-1))

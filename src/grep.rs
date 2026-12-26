@@ -691,7 +691,14 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
     let max = a.int_or("max", 0).max(0) as usize;
     let files_only = a.flag("files_only");
     let binary = a.flag("binary");
+    const MAX_FILE_SIZE_MB_CAP: f64 = 256.0;
     let max_file_size = a.float_or("max_file_size", 64.0);
+    if !max_file_size.is_finite() || max_file_size < 0.0 || max_file_size > MAX_FILE_SIZE_MB_CAP {
+        return Err(format!(
+            "ff grep: --max-file-size must be 0 (unlimited) or a finite value in (0, {}] MiB (got {})",
+            MAX_FILE_SIZE_MB_CAP, max_file_size
+        ));
+    }
 
     let maxb: Option<u64> = if max_file_size > 0.0 {
         Some((max_file_size * 1024.0 * 1024.0) as u64)

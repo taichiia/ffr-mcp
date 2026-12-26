@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — hardening follow-up (fifth external review)
+
+- **MCP EOF shutdown grace + fetch cancellation (P2)**: `fetch` now puts curl in a Job Object (`KILL_ON_JOB_CLOSE`) and watches the call's cancel token, terminating curl within ~25 ms on cancellation; stdin EOF waits at most 1 s for workers to finish and then exits (Job handles close, child trees die via `KILL_ON_JOB_CLOSE`), so tools that cannot be cancelled no longer block shutdown indefinitely.
+- **grep max_file_size_mb validation (P2)**: the value must be finite and either 0 (unlimited) or ≤ 256 MiB; `1e308`, `inf`, NaN and negative values are rejected with a clear error (CLI + MCP), preventing saturation to `u64::MAX` and unbounded whole-file reads.
+- **batch escaped tool-name budget (P2)**: tool names are sanitised (control characters → `.`) and clipped by JSON-escaped byte length (≤ 128); tail reserves are computed from each remaining item's actual worst-case serialized size instead of a fixed 512-byte guess, so escape-heavy names cannot push the batch JSON over 2 MiB.
+- **Tests**: `tests/test_ffr.py` is now 82 checks (adds hanging-fetch EOF cancellation, grep huge/non-finite max-file-size rejection, escaped tool-name batch budget regression).
+
 ## Unreleased — hardening follow-up (fourth external review)
 
 - **install.ps1 TOML safety (P1)**: Codex config updates are delegated to `install_helper.py`: a top-level TOML table scanner skips comments and single/multi-line strings, replaces only the real `[mcp_servers.ff]` table, then reparses with `tomllib` and verifies both `command`/`args` and that the rest of the config is unchanged before an atomic write (plus read-back verification). Multiline strings containing `[mcp_servers.ff]` examples are preserved.
