@@ -1,7 +1,7 @@
 // jobs.rs — ff job: background host jobs (start / list / stop / logs / clean).
 // Jobs live in <temp>/ffjobs/<id>/{meta.json,out.txt,err.txt} and survive the caller.
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -19,7 +19,7 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-fn read_meta(dir: &PathBuf) -> Option<Value> {
+fn read_meta(dir: &Path) -> Option<Value> {
     let s = fs::read_to_string(dir.join("meta.json")).ok()?;
     serde_json::from_str(&s).ok()
 }

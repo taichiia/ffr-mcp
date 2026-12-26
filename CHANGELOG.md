@@ -12,7 +12,7 @@
 - **`rm --trash`**: now requires `-r` for directories just like permanent delete (matches the tool description).
 - **MCP/docs**: `grep.pattern` schema has `minLength: 1`; `restart` description no longer claims WMI (it is the detached helper since 3.2.0); README test count updated.
 - **Tests**: `tests/test_ffr.py` is now 50 checks and adds regressions for parallel grep boundaries, empty-pattern rejection (CLI + MCP), read-only query, CWD-hijack (cmd/powershell), inherited-pipe timeout, held-handle restart and `rm --trash`.
-- **CI / style**: actions pinned to commit SHAs, `permissions: contents: read`, `cargo fmt --check` gate, `cargo audit` step; the tree is now `cargo fmt` clean.
+- **CI / style**: actions pinned to commit SHAs, `permissions: contents: read`, `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings` gates, `cargo audit` step; tree is `cargo fmt` + clippy clean (dead-code/FFI naming lints allowed crate-wide where they reflect Win32 declarations).
 
 ## 3.3.0 — 2026-12-26
 

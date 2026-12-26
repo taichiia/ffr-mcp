@@ -76,7 +76,6 @@ pub fn relaunch_helper(args: &[String]) -> i32 {
 pub mod imp {
     use super::*;
     use std::ffi::c_void;
-    use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde_json::Value;
@@ -196,10 +195,8 @@ pub mod imp {
             if ok == 0 || returned == 0 {
                 break;
             }
-            for i in 0..returned as usize {
-                let ev = events[i];
+            for &ev in events.iter().take(returned as usize) {
                 if count_total < max {
-                    let mut size: u32 = 0;
                     let mut used: u32 = 0;
                     let mut props: u32 = 0;
                     // first call with size 0 -> ERROR_INSUFFICIENT_BUFFER (122), size filled
@@ -214,7 +211,7 @@ pub mod imp {
                             &mut props,
                         )
                     };
-                    size = used + 2;
+                    let size: u32 = used + 2;
                     let mut buf = vec![0u8; size as usize];
                     let r = unsafe {
                         EvtRender(
@@ -622,7 +619,7 @@ pub mod imp {
             .unwrap_or(1);
         if n >= 8 && ncpu >= 2 {
             let nthr = ncpu.min(8);
-            let chunk = (n + nthr - 1) / nthr;
+            let chunk = n.div_ceil(nthr);
             std::thread::scope(|scope| {
                 for (pin, cout) in pending.chunks(chunk).zip(cfgs.chunks_mut(chunk)) {
                     scope.spawn(move || {
@@ -1231,8 +1228,15 @@ pub mod imp {
             ]);
             let _ = writeln!(cx.out, "{}", py_json(&v));
         } else {
-            let _ = writeln!(cx.out, "host\t{}\narch\t{}\ncpus\t{}\ncpu\t{}\nmem_total_gb\t{}\nmem_avail_gb\t{}\nmem_load_pct\t{}\nscreen\t{}\nuptime_h\t{}\npid\t{}\nelevated\t{}",
-                host, arch, nproc, cpu_name.trim(), format!("{:.1}", ms.ull_total_phys as f64 / 1073741824.0), format!("{:.1}", ms.ull_avail_phys as f64 / 1073741824.0), ms.dw_memory_load, format!("{}x{}", sx, sy), format!("{:.1}", up_ms as f64 / 3_600_000.0), pid, is_admin);
+            let mem_total = format!("{:.1}", ms.ull_total_phys as f64 / 1073741824.0);
+            let mem_avail = format!("{:.1}", ms.ull_avail_phys as f64 / 1073741824.0);
+            let scr = format!("{}x{}", sx, sy);
+            let uptime_h = format!("{:.1}", up_ms as f64 / 3_600_000.0);
+            let _ = writeln!(
+                cx.out,
+                "host\t{}\narch\t{}\ncpus\t{}\ncpu\t{}\nmem_total_gb\t{}\nmem_avail_gb\t{}\nmem_load_pct\t{}\nscreen\t{}\nuptime_h\t{}\npid\t{}\nelevated\t{}",
+                host, arch, nproc, cpu_name.trim(), mem_total, mem_avail, ms.dw_memory_load, scr, uptime_h, pid, is_admin
+            );
             for d in &disks {
                 let _ = writeln!(
                     cx.out,
@@ -1478,10 +1482,10 @@ pub mod imp {
 
     fn cmdline_rest(cmd: &str) -> (String, String) {
         let t = cmd.trim_start();
-        if t.starts_with('"') {
-            if let Some(i) = t[1..].find('"') {
-                let exe = t[1..1 + i].to_string();
-                let rest = t[i + 2..].trim_start().to_string();
+        if let Some(stripped) = t.strip_prefix('"') {
+            if let Some(i) = stripped.find('"') {
+                let exe = stripped[..i].to_string();
+                let rest = stripped[i + 1..].trim_start().to_string();
                 return (exe, rest);
             }
         }

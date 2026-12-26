@@ -2,7 +2,6 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fs;
-use std::io::Write;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -90,7 +89,7 @@ pub fn cmd_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut elapsed0: f64 = 0.0;
     let mut now0: f64 = now_f();
     let mut pending: Option<Vec<String>> = None;
-    let mut cutoff: f64 = 0.0;
+    let cutoff: f64;
 
     if let Some(st) = &st0 {
         if let Some(arr) = st.get("heap").and_then(|v| v.as_array()) {

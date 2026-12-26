@@ -1,7 +1,5 @@
 // ls.rs — cmd_ls / cmd_stat
 use std::fs;
-use std::io::Write;
-use std::path::Path;
 
 use serde_json::Value;
 

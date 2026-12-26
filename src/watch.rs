@@ -17,7 +17,6 @@ pub fn cmd_watch(a: &Args, cx: &mut Ctx) -> CmdResult {
 mod imp {
     use std::collections::HashMap;
     use std::fs;
-    use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,9 +28,7 @@ mod imp {
     use serde_json::Value;
 
     use crate::fsops::abspath_str;
-    use crate::util::{
-        emit_rows, jnum_f, jnum_i, jnum_u, obj, py_fstr, vs_owned, Args, CmdResult, Ctx,
-    };
+    use crate::util::{emit_rows, jnum_f, jnum_i, obj, py_fstr, vs_owned, Args, CmdResult, Ctx};
 
     #[allow(non_snake_case)]
     mod w {
@@ -255,7 +252,7 @@ mod imp {
             ]);
             tmp.push((row, delta));
         }
-        tmp.sort_by(|x, y| y.1.abs().cmp(&x.1.abs()));
+        tmp.sort_by_key(|x| std::cmp::Reverse(x.1.abs()));
         let mut sorted: Vec<(Value, i64)> = tmp;
         if top > 0 {
             sorted.truncate(top as usize);

@@ -1,6 +1,5 @@
 // find.rs — cmd_find: find files/dirs by name glob / size / age (BFS, stat-free when possible)
 use std::fs;
-use std::io::Write;
 use std::time::Instant;
 
 use serde_json::Value;

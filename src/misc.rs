@@ -1,5 +1,4 @@
 // misc.rs — ff open / fetch / schedule (host-side conveniences).
-use std::io::Write;
 use std::process::Command;
 
 use crate::util::{Args, CmdResult, Ctx};

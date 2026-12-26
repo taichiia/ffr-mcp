@@ -254,18 +254,17 @@ pub fn cmd_cp(a: &Args, cx: &mut Ctx) -> CmdResult {
         let sp = Path::new(s);
         let md = fs::symlink_metadata(sp)
             .map_err(|e| format!("ff cp: {}", crate::util::py_oserr(&e, s)))?;
-        let target: PathBuf;
-        if dst_is_dir {
+        let target: PathBuf = if dst_is_dir {
             let name = sp
                 .file_name()
                 .ok_or_else(|| format!("ff cp: bad source '{}'", s))?;
-            target = Path::new(&dst_s).join(name);
+            Path::new(&dst_s).join(name)
         } else {
             if srcs.len() > 1 {
                 return Err("ff cp: destination is not a directory".to_string());
             }
-            target = PathBuf::from(&dst_s);
-        }
+            PathBuf::from(&dst_s)
+        };
         if md.is_dir() && !rec {
             return Err(format!(
                 "ff cp: '{}' is a directory (use -r / --recursive)",
@@ -526,7 +525,12 @@ pub fn cmd_touch(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut lines = Vec::new();
     for p in &paths {
         let pp = Path::new(p);
-        match fs::OpenOptions::new().create(true).write(true).open(pp) {
+        match fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(pp)
+        {
             Ok(f) => {
                 let _ = f.set_modified(SystemTime::now());
             }

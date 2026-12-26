@@ -1,6 +1,5 @@
 // du.rs — cmd_du (BFS with budget/state checkpointing, rollup, --db variant in index.rs)
 use std::fs;
-use std::io::Write;
 use std::time::Instant;
 
 use indexmap::IndexMap;
@@ -18,7 +17,7 @@ pub type Pair = (u64, u64); // bytes, files
 pub fn rollup(local: &IndexMap<String, Pair>) -> IndexMap<String, Pair> {
     let mut rolled: IndexMap<String, Pair> = local.clone();
     let mut keys: Vec<&String> = local.keys().collect();
-    keys.sort_by(|a, b| b.len().cmp(&a.len())); // stable, longest first
+    keys.sort_by_key(|a| std::cmp::Reverse(a.len())); // stable, longest first
     for k in keys {
         let par = dirname_str(k);
         if par != *k && rolled.contains_key(&par) {
@@ -172,7 +171,7 @@ pub fn cmd_du(a: &Args, cx: &mut Ctx) -> CmdResult {
             .iter()
             .filter(|(k, _)| *k != &root && depth_rel(k, &root) <= depth)
             .collect();
-        sub.sort_by(|x, y| y.1 .0.cmp(&x.1 .0));
+        sub.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
         if top > 0 {
             sub.truncate(top as usize);
         }

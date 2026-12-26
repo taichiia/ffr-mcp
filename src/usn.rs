@@ -17,7 +17,6 @@ pub fn cmd_usn(a: &Args, cx: &mut Ctx) -> CmdResult {
 mod imp {
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
-    use std::io::Write;
 
     use serde_json::Value;
 
@@ -190,7 +189,7 @@ mod imp {
 
     pub fn cmd_usn(a: &Args, cx: &mut Ctx) -> CmdResult {
         let drive_raw = a.opt_str("drive").unwrap_or_else(|| "C".to_string());
-        let trimmed = drive_raw.trim_end_matches(|c| c == ':' || c == '\\' || c == '/');
+        let trimmed = drive_raw.trim_end_matches([':', '\\', '/']);
         let drive: String = trimmed.to_uppercase().chars().take(1).collect();
         let drive = if drive.is_empty() {
             "C".to_string()
@@ -363,10 +362,7 @@ mod imp {
             let mut seen: HashSet<u64> = HashSet::new();
             while parts.len() < 96 && !seen.contains(&cur) {
                 seen.insert(cur);
-                let (par, name) = match m.get(&cur) {
-                    Some(x) => x,
-                    None => return None,
-                };
+                let (par, name) = m.get(&cur)?;
                 if *par == cur || (cur & 0xFFFFFFFFFFFF) == 5 {
                     parts.push(name.clone());
                     break;

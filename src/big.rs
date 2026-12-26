@@ -2,7 +2,6 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fs;
-use std::io::Write;
 use std::time::Instant;
 
 use serde_json::Value;

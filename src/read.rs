@@ -1,7 +1,7 @@
 // read.rs — cmd_read (head / tail / start+lines / all, numbering)
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::util::{py_oserr, Args, CmdResult, Ctx};
@@ -188,10 +188,7 @@ pub fn cmd_read(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
 
     // default / --head: stop after N lines (an explicit --head 0 prints nothing)
-    let n = match head {
-        Some(h) => h,
-        None => 50,
-    };
+    let n = head.unwrap_or(50);
     if n == 0 {
         return Ok(0);
     }

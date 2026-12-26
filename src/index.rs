@@ -2,7 +2,6 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
@@ -273,7 +272,7 @@ pub fn cmd_diff(a: &Args, cx: &mut Ctx) -> CmdResult {
     for k in ["added", "removed", "grown", "shrunk", "touched"] {
         cnt.insert(k, (0, 0));
     }
-    let mut push = |heap: &mut BinaryHeap<Reverse<DiffItem>>, delta: i64, row: Value| {
+    let push = |heap: &mut BinaryHeap<Reverse<DiffItem>>, delta: i64, row: Value| {
         let ad = delta.unsigned_abs();
         let path = row
             .get("path")
@@ -377,16 +376,15 @@ pub fn cmd_diff(a: &Args, cx: &mut Ctx) -> CmdResult {
             );
         } else if x.size != y.size {
             let d = y.size - x.size;
-            let name;
-            if d > 0 {
+            let name = if d > 0 {
                 cnt.get_mut("grown").unwrap().0 += 1;
                 cnt.get_mut("grown").unwrap().1 += d;
-                name = "grew";
+                "grew"
             } else {
                 cnt.get_mut("shrunk").unwrap().0 += 1;
                 cnt.get_mut("shrunk").unwrap().1 += -d;
-                name = "shrank";
-            }
+                "shrank"
+            };
             push(
                 &mut heap,
                 d,
@@ -707,7 +705,7 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
             .iter()
             .filter(|(k, _)| *k != &root && depth_of(k) <= depth)
             .collect();
-        sub.sort_by(|x, y| y.1 .0.cmp(&x.1 .0));
+        sub.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
         if top > 0 {
             sub.truncate(top as usize);
         }
@@ -779,7 +777,7 @@ pub fn db_big(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mapper = |r: &rusqlite::Row| -> rusqlite::Result<(String, i64, i64)> {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     };
-    let mut rs = if let Some(_) = hours {
+    let mut rs = if hours.is_some() {
         stmt.query(params![cutoff, top])
             .map_err(|e| format!("ff: {}", e))?
     } else {

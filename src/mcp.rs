@@ -433,14 +433,8 @@ fn conv_watch(d: &Value) -> Result<Args, String> {
     let mut a = Args::new("watch");
     a.put_str("path", &req_str(&d, "path")?);
     let secs = match d.get("seconds") {
-        None => 30.0,
-        Some(v) => {
-            if truthy(v) {
-                jfloat(v)?
-            } else {
-                30.0
-            }
-        }
+        Some(v) if truthy(v) => jfloat(v)?,
+        _ => 30.0,
     };
     a.put("seconds", Val::Float(secs));
     a.put("top", Val::Int(get_int(&d, "top", 30)?));
@@ -607,14 +601,12 @@ pub fn call_tool(name: &str, arguments: &Value) -> (String, bool, i32) {
     }
     // The MCP stdio channel IS stdin: a tool that reads host stdin would swallow the
     // JSON-RPC stream and deadlock the whole server. Reject in MCP mode (CLI keeps stdin).
-    if name == "write" {
-        if arguments.get("stdin").map(truthy).unwrap_or(false) {
-            return (
-                "bad arguments for write: stdin=true is not available over MCP (stdin is the JSON-RPC channel); use text=... or stdin_file=PATH".to_string(),
-                true,
-                1,
-            );
-        }
+    if name == "write" && arguments.get("stdin").map(truthy).unwrap_or(false) {
+        return (
+            "bad arguments for write: stdin=true is not available over MCP (stdin is the JSON-RPC channel); use text=... or stdin_file=PATH".to_string(),
+            true,
+            1,
+        );
     }
     if name == "run" {
         if let Some(Value::String(s)) = arguments.get("stdin") {
@@ -836,9 +828,8 @@ pub fn run_mcp_server() -> i32 {
             write_msg(&mut out, &error(Value::Null, -32600, "invalid request"));
             continue;
         }
-        match handle(&msg) {
-            Some(r) => write_msg(&mut out, &r),
-            None => {}
+        if let Some(r) = handle(&msg) {
+            write_msg(&mut out, &r)
         }
     }
     0

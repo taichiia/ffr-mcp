@@ -3,7 +3,6 @@ use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs;
-use std::io::Write;
 use std::time::Instant;
 
 use indexmap::IndexMap;
@@ -15,8 +14,8 @@ use crate::fsops::{
     resolve_state, save_state, DirQueue,
 };
 use crate::util::{
-    emit_rows, fmt_of, human, jnum_f, jnum_i, jnum_u, now_f, obj, py_fstr, py_json, round2, tstr,
-    vs_owned, Args, CmdResult, Ctx,
+    fmt_of, human, jnum_f, jnum_i, jnum_u, now_f, obj, py_fstr, py_json, round2, tstr, vs_owned,
+    Args, CmdResult, Ctx,
 };
 
 const AGE_LABELS: [&str; 5] = ["<1d", "1-7d", "7-30d", "30-365d", ">1y"];
@@ -304,7 +303,7 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
         .iter()
         .filter(|(k, _)| *k != &root && depth_rel(k, &root) <= depth.max(0) as usize)
         .collect();
-    sub.sort_by(|x, y| y.1 .0.cmp(&x.1 .0));
+    sub.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
     let top_dirs: Vec<Value> = sub
         .iter()
         .take(topn)

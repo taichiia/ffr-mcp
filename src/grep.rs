@@ -1,7 +1,7 @@
 // grep.rs — cmd_grep: literal (memmem) + regex (bytes regex) search, mmap fast path.
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::fsops::{py_abspath, walk_files};
@@ -438,7 +438,7 @@ fn grep_one_file(
     pf: Option<&Prefilter>,
     needle: &Option<Vec<u8>>,
     ic: bool,
-    scratch: &mut Vec<u8>,
+    scratch: &mut [u8],
     st: &mut GrepState,
 ) {
     let path_s = p.to_string_lossy().into_owned();
@@ -844,7 +844,7 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
     if files_only {
         let mut seen: Vec<&str> = Vec::new();
         for (p, _, _) in &st.rows {
-            if !seen.iter().any(|x| *x == p.as_str()) {
+            if !seen.contains(&p.as_str()) {
                 seen.push(p.as_str());
                 let _ = writeln!(out, "{}", p);
             }

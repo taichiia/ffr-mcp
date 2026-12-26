@@ -18,7 +18,6 @@ pub fn cmd_reg(a: &Args, cx: &mut Ctx) -> CmdResult {
 pub mod imp {
     use super::*;
     use std::ffi::c_void;
-    use std::io::Write;
 
     pub type HKEY = *mut c_void;
     pub type LPCWSTR = *const u16;

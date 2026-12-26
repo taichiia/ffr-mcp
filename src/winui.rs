@@ -38,7 +38,6 @@ pub mod imp2 {
     use super::*;
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::io::Write;
 
     use crate::util::{jnum_u, obj, py_json, vs_owned};
     use serde_json::Value;
@@ -87,7 +86,7 @@ pub mod imp2 {
     }
 
     thread_local! {
-        static WINS: RefCell<Vec<WinInfo>> = RefCell::new(Vec::new());
+        static WINS: RefCell<Vec<WinInfo>> = const { RefCell::new(Vec::new()) };
     }
 
     extern "system" fn enum_cb(h: HWND, _l: isize) -> i32 {
@@ -550,7 +549,7 @@ pub mod imp2 {
             return Err("ff screen: CreateCompatibleDC failed".to_string());
         }
         // top-down 32bpp DIB section: BitBlt straight into memory we can read
-        let mut bmi = BitmapInfoHeader {
+        let bmi = BitmapInfoHeader {
             bi_size: 40,
             bi_width: w,
             bi_height: -h,

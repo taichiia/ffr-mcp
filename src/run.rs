@@ -79,7 +79,7 @@ mod winjob {
 
 fn b64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut i = 0usize;
     while i + 3 <= bytes.len() {
         let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | bytes[i + 2] as u32;
@@ -474,6 +474,7 @@ fn elevate_run(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn elevate_run(
     shell: &str,
     toks: &[String],

@@ -1,3 +1,9 @@
+#![allow(clippy::upper_case_acronyms)] // Win32 FFI type names mirror the Windows API
+#![allow(clippy::type_complexity)] // boxed closures / render fn types
+#![allow(clippy::chunks_exact_to_as_chunks)] // explicit 2-byte pairs are clearer here
+#![allow(dead_code)] // Win32 FFI declarations and parity helpers are kept complete
+#![allow(non_camel_case_types)] // WIN32_ERROR
+
 // ffr — ff (fast file helper) in Rust. Full port of ff.py v2.2.
 //
 // Subcommands: ls stat du report big recent find grep read index diff query
@@ -26,7 +32,7 @@ mod winui;
 
 use std::collections::HashMap;
 use std::env;
-use std::io::{self, Write};
+use std::io;
 use std::process::exit;
 
 use util::{Args, CmdResult, Ctx, Val};
