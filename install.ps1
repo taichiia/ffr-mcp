@@ -7,10 +7,13 @@
     1. Locates (or builds with cargo) ffr.exe
     2. Installs it to %LOCALAPPDATA%\Programs\ffr\ffr.exe and adds that folder to the user PATH
     3. Registers the "ff" MCP server in Claude Desktop's claude_desktop_config.json,
-       Codex's ~\.codex\config.toml and (when Python + CC Switch exist) CC Switch's
-       mcp_servers table (existing files are backed up first; other MCP servers are
-       left untouched, and an existing [mcp_servers.ff] block is converged to the
-       current install path instead of being left stale)
+       Codex's ~\.codex\config.toml (edited via TOML parsing and re-verified) and
+       CC Switch's mcp_servers table with enabled_codex = 1 (existing files are
+       backed up first; other MCP servers are left untouched, and an existing
+       [mcp_servers.ff] table is replaced in place).
+
+    Requires Python 3.11+ (sqlite3 + tomllib) for the Codex/CC Switch steps.
+    CC Switch registration is mandatory unless -SkipCcSwitch is passed.
 
     Restart Claude Desktop / Codex afterwards to load the server.
 
@@ -24,10 +27,11 @@
     powershell -ExecutionPolicy Bypass -File install.ps1
 
 .PARAMETER SkipCcSwitch
-    Do not register the ff MCP server in CC Switch's mcp_servers table.
+    Explicitly skip CC Switch registration (by default a missing database/Python is an error).
 
 .PARAMETER CcSwitchDb
     Path to CC Switch's SQLite database (default: %USERPROFILE%\.cc-switch\cc-switch.db).
+    The database must contain mcp_servers with an enabled_codex column.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1 -Exe .\target\x86_64-pc-windows-msvc\release\ffr.exe -SkipCodex
@@ -47,6 +51,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 function Say([string]$m) { Write-Host "[ffr] $m" }
+
+$script:InstallerPython = $null
+function Get-InstallerPython {
+    if ($script:InstallerPython) { return $script:InstallerPython }
+    foreach ($cand in @('python', 'python3', 'py')) {
+        $cmd = Get-Command $cand -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
+        if (-not $cmd) { continue }
+        & $cmd.Source -c "import sqlite3, tomllib" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $script:InstallerPython = $cmd.Source
+            return $cmd.Source
+        }
+    }
+    throw 'No working Python 3.11+ (sqlite3 + tomllib) found; required for TOML-safe Codex config updates and CC Switch registration. Install Python 3.11+, or pass -SkipCodex / -SkipCcSwitch explicitly.'
+}
 
 # ---- 1. find / build ffr.exe -------------------------------------------------
 $repo = $PSScriptRoot
@@ -139,39 +158,15 @@ if (-not $SkipCodex) {
     if (-not $cx) { $cx = Join-Path $env:USERPROFILE '.codex\config.toml' }
     $cxDir = Split-Path -Parent $cx
     if ((Test-Path -LiteralPath $cx) -or (Test-Path -LiteralPath $cxDir)) {
-        $exeToml = ($dest -replace '\\', '/') -replace '"', '\"'
-        $txt = ''
+        $py = Get-InstallerPython
+        $helper = Join-Path $repo 'install_helper.py'
+        if (-not (Test-Path -LiteralPath $helper)) { throw "Installer helper not found: $helper" }
         if (Test-Path -LiteralPath $cx) {
             Copy-Item -LiteralPath $cx -Destination ($cx + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) -Force
-            $raw = Get-Content -LiteralPath $cx -Raw -Encoding UTF8
-            if ($null -ne $raw) { $txt = $raw }
         }
-        $block = "[mcp_servers.ff]`ncommand = `"$exeToml`"`nargs = [`"mcp`"]`n"
-        $rx = [regex]'(?ms)^[ \t]*\[mcp_servers\.ff\][ \t]*\r?\n.*?(?=^[ \t]*\[|\z)'
-        $mm = $rx.Match($txt)
-        if ($mm.Success) {
-            # Replace only our own table so a re-install (or a new InstallDir) converges.
-            $tail = $txt.Substring($mm.Index + $mm.Length)
-            $sep = ''
-            if ($tail.Length -gt 0) { $sep = "`n" }
-            $new = $txt.Substring(0, $mm.Index) + $block + $sep + $tail
-            $action = 'updated'
-        } elseif ([string]::IsNullOrWhiteSpace($txt)) {
-            $new = $block
-            $action = 'created'
-        } else {
-            $new = $txt.TrimEnd() + "`n`n" + $block
-            $action = 'added'
-        }
-        New-Item -ItemType Directory -Force -Path $cxDir | Out-Null
-        [IO.File]::WriteAllText($cx, $new, $utf8)
-        $check = Get-Content -LiteralPath $cx -Raw -Encoding UTF8
-        $cm = [regex]::Match($check, '(?ms)^[ \t]*\[mcp_servers\.ff\][ \t]*\r?\n.*?(?=^[ \t]*\[|\z)')
-        $wantRe = '(?m)^\s*command\s*=\s*"' + [regex]::Escape($exeToml) + '"'
-        if (-not $cm.Success -or $cm.Value -notmatch $wantRe) {
-            throw "Codex config verification failed: $cx does not have [mcp_servers.ff] command = `"$exeToml`""
-        }
-        Say "Codex config $action and verified: $cx  (restart Codex to load)"
+        $action = & $py $helper codex $cx $dest
+        if ($LASTEXITCODE -ne 0) { throw "Codex config update failed for $cx" }
+        Say "Codex config $($action -join '') and verified: $cx  (restart Codex to load)"
     } else {
         Say "Codex not found (no $cxDir) - skipped; see README for the TOML snippet."
     }
@@ -179,74 +174,21 @@ if (-not $SkipCodex) {
 
 # ---- 5. CC Switch registration ------------------------------------------------
 # Local convention: every MCP server is listed in both Codex and CC Switch, with
-# enabled_codex = 1. CC Switch stores an SQLite DB; use Python's sqlite3 to upsert
-# the ff row (leaving every other row and its enabled flags untouched).
+# enabled_codex = 1. A missing database/Python/column is an error by default;
+# only an explicit -SkipCcSwitch bypasses this step. The helper upserts just the
+# ff row (preserving existing enabled flags and other rows) and verifies read-back.
 if (-not $SkipCcSwitch) {
     $db = $CcSwitchDb
     if (-not $db) { $db = Join-Path $env:USERPROFILE '.cc-switch\cc-switch.db' }
     if (-not (Test-Path -LiteralPath $db)) {
-        Say "CC Switch database not found ($db) - skipped"
-    } else {
-        $py = $null
-        foreach ($cand in @('python', 'python3', 'py')) {
-            $cmd = Get-Command $cand -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
-            if (-not $cmd) { continue }
-            & $cmd.Source -c "import sqlite3" 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) { $py = $cmd.Source; break }
-        }
-        if (-not $py) {
-            Say "No working Python (with sqlite3) found - skipped CC Switch registration; add ff manually"
-        } else {
-            $pyLines = @(
-                'import json, sqlite3, sys',
-                'db, exe = sys.argv[1], sys.argv[2]',
-                'cfg = json.dumps({"type": "stdio", "command": exe, "args": ["mcp"]}, separators=(",", ":"))',
-                'con = sqlite3.connect(db, timeout=10)',
-                'try:',
-                '    cols = [r[1] for r in con.execute("PRAGMA table_info(mcp_servers)").fetchall()]',
-                '    if not cols:',
-                '        raise SystemExit("mcp_servers table missing in " + db)',
-                '    row = con.execute("SELECT id FROM mcp_servers WHERE id = ?", ("ff",)).fetchone()',
-                '    if row:',
-                '        con.execute("UPDATE mcp_servers SET name = ?, server_config = ? WHERE id = ?", ("ff", cfg, "ff"))',
-                '    else:',
-                '        fields = [("id", "ff"), ("name", "ff"), ("server_config", cfg)]',
-                '        if "enabled_codex" in cols:',
-                '            fields.append(("enabled_codex", 1))',
-                '        names = ", ".join(k for k, _ in fields)',
-                '        marks = ", ".join("?" for _ in fields)',
-                '        con.execute("INSERT INTO mcp_servers (" + names + ") VALUES (" + marks + ")", [v for _, v in fields])',
-                '    if "enabled_codex" in cols:',
-                '        con.execute("UPDATE mcp_servers SET enabled_codex = 1 WHERE id = ?", ("ff",))',
-                '    con.commit()',
-                '    if "enabled_codex" in cols:',
-                '        got = con.execute("SELECT server_config, enabled_codex FROM mcp_servers WHERE id = ?", ("ff",)).fetchone()',
-                '    else:',
-                '        got = con.execute("SELECT server_config, 1 FROM mcp_servers WHERE id = ?", ("ff",)).fetchone()',
-                '    if not got:',
-                '        raise SystemExit("verification failed: ff row missing")',
-                '    try:',
-                '        parsed = json.loads(got[0])',
-                '    except Exception as e:',
-                '        raise SystemExit("verification failed: bad server_config JSON: %s" % e)',
-                '    if parsed.get("command") != exe or parsed.get("args") != ["mcp"] or parsed.get("type") != "stdio":',
-                '        raise SystemExit("verification failed: server_config mismatch: %r" % parsed)',
-                '    if "enabled_codex" in cols and not got[1]:',
-                '        raise SystemExit("verification failed: enabled_codex is not 1 for ff")',
-                'finally:',
-                '    con.close()'
-            )
-            $tmpPy = Join-Path ([IO.Path]::GetTempPath()) ('ffr-ccswitch-' + [guid]::NewGuid().ToString('N') + '.py')
-            try {
-                [IO.File]::WriteAllText($tmpPy, ($pyLines -join "`n"), $utf8)
-                & $py $tmpPy $db $dest
-                if ($LASTEXITCODE -ne 0) { throw "CC Switch registration failed for $db" }
-            } finally {
-                Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
-            }
-            Say "CC Switch updated and verified: $db  (ff -> $dest; enabled_codex = 1)"
-        }
+        throw "CC Switch database not found: $db (policy requires Codex + CC Switch registration with enabled_codex=1; pass -SkipCcSwitch to skip explicitly)"
     }
+    $py = Get-InstallerPython
+    $helper = Join-Path $repo 'install_helper.py'
+    if (-not (Test-Path -LiteralPath $helper)) { throw "Installer helper not found: $helper" }
+    & $py $helper ccswitch $db $dest
+    if ($LASTEXITCODE -ne 0) { throw "CC Switch registration failed for $db" }
+    Say "CC Switch updated and verified: $db  (ff -> $dest; enabled_codex = 1)"
 }
 
 Say 'done. Restart Claude Desktop / Codex / CC Switch to load the ff MCP server.'

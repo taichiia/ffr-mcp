@@ -98,24 +98,76 @@ fn cap_result(text: String, produced: Option<u64>) -> String {
     s
 }
 
-/// Fit a batch item into the remaining batch output budget.
-fn truncate_to_budget(text: String, budget: &mut usize) -> String {
-    if text.len() <= *budget {
-        *budget -= text.len();
-        return text;
+/// Item shown to the client for one batch entry.
+fn batch_item(tool: &str, ok: bool, code: i32, text: &str, truncated: bool) -> Value {
+    obj(vec![
+        ("tool", Value::String(tool.to_string())),
+        ("ok", Value::Bool(ok)),
+        ("code", Value::Number(code.into())),
+        ("text", Value::String(text.to_string())),
+        ("truncated", Value::Bool(truncated)),
+    ])
+}
+
+fn batch_item_len(tool: &str, ok: bool, code: i32, text: &str, truncated: bool) -> usize {
+    py_json(&batch_item(tool, ok, code, text, truncated)).len()
+}
+
+fn batch_doc(results: Vec<Value>, truncated: bool) -> Value {
+    obj(vec![
+        ("results", Value::Array(results)),
+        ("truncated", Value::Bool(truncated)),
+    ])
+}
+
+/// Keep echoed tool names small so a malformed batch cannot blow the JSON
+/// budget with one item's `tool` field alone.
+fn clip_tool_name(tool: &str) -> String {
+    const MAX_TOOL_NAME: usize = 128;
+    if tool.len() <= MAX_TOOL_NAME {
+        return tool.to_string();
     }
-    let orig = text.len();
-    let mut cut = (*budget).min(text.len());
-    while cut > 0 && !text.is_char_boundary(cut) {
+    let mut cut = MAX_TOOL_NAME;
+    while cut > 0 && !tool.is_char_boundary(cut) {
         cut -= 1;
     }
-    let mut s = text[..cut].to_string();
-    *budget = 0;
-    s.push_str(&format!(
-        "\n[ffr-mcp: batch output limit reached; {} of {} bytes shown]",
-        cut, orig
-    ));
-    s
+    format!("{}...", &tool[..cut])
+}
+
+/// Fit a batch item's text into `avail` serialized bytes. Returns the (possibly
+/// truncated) text and whether truncation happened. The caller reserves enough
+/// tail space that an empty item always fits.
+fn fit_batch_text(tool: &str, ok: bool, code: i32, text: &str, avail: usize) -> (String, bool) {
+    if batch_item_len(tool, ok, code, text, false) <= avail {
+        return (text.to_string(), false);
+    }
+    if batch_item_len(tool, ok, code, text, true) <= avail {
+        return (text.to_string(), true);
+    }
+    let mut lo = 0usize;
+    let mut hi = text.len();
+    while hi - lo > 1 {
+        let mut mid = lo + (hi - lo) / 2;
+        while mid > lo && !text.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if mid == lo {
+            let mut nb = lo + 1;
+            while nb < hi && !text.is_char_boundary(nb) {
+                nb += 1;
+            }
+            if nb >= hi {
+                break;
+            }
+            mid = nb;
+        }
+        if batch_item_len(tool, ok, code, &text[..mid], true) <= avail {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (text[..lo].to_string(), true)
 }
 
 pub fn tools_value() -> Value {
@@ -685,11 +737,19 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
             1,
         );
     }
-    let mut results: Vec<Value> = Vec::with_capacity(calls.len());
+    // Serialized-size budget: every item is fitted inside the JSON envelope so
+    // the final document stays valid JSON and <= MAX_RESULT_BYTES. Truncation is
+    // reported with explicit `truncated` booleans (per item and top level).
+    const BATCH_ITEM_RESERVE: usize = 512;
+    let n = calls.len();
+    let doc_overhead = py_json(&batch_doc(Vec::new(), false)).len();
+    let mut results: Vec<Value> = Vec::with_capacity(n);
     let mut any_err = false;
-    let mut budget: usize = MAX_RESULT_BYTES;
-    for c in &calls {
+    let mut any_truncated = false;
+    let mut used = doc_overhead;
+    for (i, c) in calls.iter().enumerate() {
         let tool = c.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        let tool_s = clip_tool_name(tool);
         let args = c
             .get("args")
             .or_else(|| c.get("arguments"))
@@ -703,16 +763,23 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
         if is_err {
             any_err = true;
         }
-        let text = truncate_to_budget(text, &mut budget);
-        results.push(obj(vec![
-            ("tool", Value::String(tool.to_string())),
-            ("ok", Value::Bool(!is_err)),
-            ("code", Value::Number(code.into())),
-            ("text", Value::String(text)),
-        ]));
+        let ok = !is_err;
+        let sep = if results.is_empty() { 0 } else { 2 }; // ", " separator
+        let remaining_after = n - i - 1;
+        let reserve_tail = remaining_after * (2 + BATCH_ITEM_RESERVE);
+        let avail = MAX_RESULT_BYTES.saturating_sub(used + sep + reserve_tail);
+        let (fitted, truncated) = fit_batch_text(&tool_s, ok, code, &text, avail);
+        if truncated {
+            any_truncated = true;
+        }
+        let item_len = batch_item_len(&tool_s, ok, code, &fitted, truncated);
+        used += sep + item_len;
+        results.push(batch_item(&tool_s, ok, code, &fitted, truncated));
     }
-    let v = obj(vec![("results", Value::Array(results))]);
-    (py_json(&v), any_err, if any_err { 1 } else { 0 })
+    let v = batch_doc(results, any_truncated);
+    let out = py_json(&v);
+    debug_assert!(out.len() <= MAX_RESULT_BYTES);
+    (out, any_err, if any_err { 1 } else { 0 })
 }
 
 // --------------------------------------------------------------------------- //
@@ -720,8 +787,8 @@ fn batch_tool(arguments: &Value) -> (String, bool, i32) {
 // --------------------------------------------------------------------------- //
 pub fn call_tool(name: &str, arguments: &Value) -> (String, bool, i32) {
     if name == "batch" {
-        let (text, is_err, code) = batch_tool(arguments);
-        return (cap_result(text, None), is_err, code);
+        // batch_tool keeps its JSON document valid and within MAX_RESULT_BYTES.
+        return batch_tool(arguments);
     }
     // The MCP stdio channel IS stdin: a tool that reads host stdin would swallow the
     // JSON-RPC stream and deadlock the whole server. Reject in MCP mode (CLI keeps stdin).
@@ -990,8 +1057,19 @@ pub fn run_mcp_server() -> i32 {
     let mut reader = BufReader::new(stdin.lock());
     let inflight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     loop {
+        // Reap finished worker handles so the list does not grow without bound.
+        let mut k = 0usize;
+        while k < workers.len() {
+            if workers[k].is_finished() {
+                let h = workers.remove(k);
+                let _ = h.join();
+            } else {
+                k += 1;
+            }
+        }
         buf.clear();
         let st = match read_line_limited(&mut reader, &mut buf, MAX_REQUEST_BYTES) {
             Ok(s) => s,
@@ -1089,7 +1167,7 @@ pub fn run_mcp_server() -> i32 {
             }
             let msg2 = msg.clone();
             let inflight2 = inflight.clone();
-            thread::spawn(move || {
+            let worker = thread::spawn(move || {
                 CANCEL_FLAG.with(|c| *c.borrow_mut() = Some(token.clone()));
                 let resp = handle(&msg2);
                 CANCEL_FLAG.with(|c| *c.borrow_mut() = None);
@@ -1101,11 +1179,24 @@ pub fn run_mcp_server() -> i32 {
                     }
                 }
             });
+            workers.push(worker);
             continue;
         }
         if let Some(r) = handle(&msg) {
             write_msg(&r)
         }
+    }
+    // stdin closed (or a read error): cancel every in-flight tool call and wait
+    // for the workers to clean up (run kills its job tree, watch cancels I/O)
+    // before the process exits, so no child process is left orphaned.
+    {
+        let map = inflight.lock().unwrap();
+        for tok in map.values() {
+            tok.store(true, Ordering::Relaxed);
+        }
+    }
+    for h in workers {
+        let _ = h.join();
     }
     0
 }

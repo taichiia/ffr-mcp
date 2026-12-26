@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — hardening follow-up (fourth external review)
+
+- **install.ps1 TOML safety (P1)**: Codex config updates are delegated to `install_helper.py`: a top-level TOML table scanner skips comments and single/multi-line strings, replaces only the real `[mcp_servers.ff]` table, then reparses with `tomllib` and verifies both `command`/`args` and that the rest of the config is unchanged before an atomic write (plus read-back verification). Multiline strings containing `[mcp_servers.ff]` examples are preserved.
+- **MCP EOF cleanup (P2)**: stdin EOF/read errors now set every in-flight cancel token and join all workers before exit; `run` Job objects use `KILL_ON_JOB_CLOSE` (extended limit info, class 9), so remaining child trees die even on abrupt exit; a regression test verifies no orphaned child after EOF.
+- **batch JSON validity (P2)**: `batch` budgets the serialized JSON envelope (including `, ` separators), fits each item's text with a char-boundary binary search, adds per-item and top-level `truncated` booleans, and is never post-truncated as a raw string; MCP and `ffr call batch` outputs remain parseable and <= 2 MiB.
+- **grep memory bound (P2)**: the big binary regex scan reads through `Read::take(max_file_size + 1)` and re-checks the actual byte count (skips if the file grew past the metadata limit); `max_file_size_mb=0` (unlimited) with binary + regex on >32 MB files is rejected with an explicit error instead of loading unbounded files; scans also honour MCP cancellation per file/chunk.
+- **watch handle safety (P2)**: the cancel/timer thread handle is joined before `CloseHandle`, so `CancelIoEx` can no longer run against a closed/reused handle value.
+- **CC Switch enforcement (P2)**: missing CC Switch DB, missing Python 3.11+ (`sqlite3` + `tomllib`), or a missing `enabled_codex` column now fail the installer by default; only explicit `-SkipCcSwitch` skips registration.
+- **Tests**: `tests/test_ffr.py` is now 78 checks, adding regressions for truncated batch JSON validity (MCP + CLI), grep unlimited binary-regex rejection (CLI + MCP), MCP EOF killing a running child, TOML-safe Codex convergence with multiline-string decoys, and CC Switch failure-by-default/schema checks.
+
 ## Unreleased — hardening follow-up (third external review)
 
 - **`grep` (P1)**: large binary files (>32 MiB) with regex patterns are now scanned whole-file (bounded by `max_file_size_mb`, default 64 MiB) instead of a 2048-byte-carry chunked scan that silently dropped long matches straddling a chunk edge (e.g. `A{3000}`). The `memmap2` dependency was removed: files are streamed/read instead of mapped, so a log rotated/truncated by another process cannot raise `EXCEPTION_IN_PAGE_ERROR` and take down the server.

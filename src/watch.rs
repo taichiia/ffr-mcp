@@ -115,7 +115,7 @@ mod imp {
         let cancel = crate::mcp::current_cancel();
         let hh = h as usize;
         let wait_secs = if seconds > 0.0 { seconds } else { 0.0 };
-        thread::spawn(move || {
+        let tw = thread::spawn(move || {
             let dl = Instant::now() + Duration::from_secs_f64(wait_secs);
             // Sleep in short slices so an MCP cancellation ends the watch promptly.
             while !fin2.load(Ordering::Relaxed) && Instant::now() < dl {
@@ -237,6 +237,9 @@ mod imp {
             }
         }
         finished.store(true, Ordering::Relaxed);
+        // Wait for the timer/cancel thread before closing the handle; otherwise it
+        // could still call CancelIoEx on a handle value Windows has reused.
+        let _ = tw.join();
         unsafe {
             w::CloseHandle(h);
         }

@@ -45,7 +45,9 @@ The script will:
 
 1. build `ffr.exe` with cargo if needed (or reuse an existing binary / the installed copy),
 2. install it to `%LOCALAPPDATA%\Programs\ffr\ffr.exe` and add that folder to the user PATH,
-3. register the `ff` MCP server in Claude Desktop's `claude_desktop_config.json`, Codex's `~/.codex/config.toml`, and (when Python + CC Switch are available) CC Switch's `mcp_servers` table with `enabled_codex = 1`; configs are re-read after writing, and an existing `[mcp_servers.ff]` block is updated in place to the current path (each existing config file is backed up as `*.bak-<timestamp>`; other MCP servers and CC Switch rows are left untouched).
+3. register the `ff` MCP server in Claude Desktop's `claude_desktop_config.json`, Codex's `~/.codex/config.toml` (edited by `install_helper.py` with a TOML table scanner and verified by re-parsing with `tomllib`) and CC Switch's `mcp_servers` table with `enabled_codex = 1` (CC Switch registration is required by default; missing DB/Python/`enabled_codex` is an error unless `-SkipCcSwitch` is passed). Existing files are backed up as `*.bak-<timestamp>`; an existing `[mcp_servers.ff]` table is replaced in place; other MCP servers and CC Switch rows are left untouched.
+
+The Codex/CC Switch steps require Python 3.11+ (with `sqlite3` and `tomllib`).
 
 Then restart Claude Desktop / Codex / CC Switch to load the server.
 
@@ -74,7 +76,7 @@ Deploy the ffr MCP server on this Windows machine.
 
 ## Use as an MCP server
 
-`ffr.exe mcp` speaks MCP over stdio (newline-delimited JSON-RPC 2.0). `initialize` negotiates one of the supported protocol versions (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; anything else gets `2025-03-26`). Tools are served via `tools/list` / `tools/call`. Each stdin line is capped at 1 MiB (oversized lines get a `-32600` error and the server keeps running); one tool result text is capped at 2 MiB with an explicit truncation marker; `batch` allows up to 32 calls sharing that 2 MiB budget. `tools/call` runs on a worker thread (up to 8 concurrent) so `ping` / `tools/list` stay responsive, and `notifications/cancelled` aborts a running `watch` or `run` (suppressing its response).
+`ffr.exe mcp` speaks MCP over stdio (newline-delimited JSON-RPC 2.0). `initialize` negotiates one of the supported protocol versions (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; anything else gets `2025-03-26`). Tools are served via `tools/list` / `tools/call`. Each stdin line is capped at 1 MiB (oversized lines get a `-32600` error and the server keeps running); one tool result text is capped at 2 MiB with an explicit truncation marker; `batch` allows up to 32 calls sharing that 2 MiB budget. `tools/call` runs on a worker thread (up to 8 concurrent) so `ping` / `tools/list` stay responsive, and `notifications/cancelled` aborts a running `watch` or `run` (suppressing its response). On stdin EOF the server cancels all in-flight calls and waits for their cleanup before exiting. `batch` truncation happens inside each item's `text` field with explicit `truncated` booleans (per item and top level), so the batch response stays valid JSON within 2 MiB.
 
 Claude Desktop (`claude_desktop_config.json`):
 
@@ -152,7 +154,7 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 | `big` | Largest files under a tree (optional `hours` recency filter). |
 | `recent` | Files modified within the last N hours / since a date. |
 | `find` | Find files/dirs by name glob, size, age; `detail` gives stat rows. |
-| `grep` | Regex/literal search in files → `path:line:text`. `ignore_case`, `files_only`, `max`, `binary` (byte offset + printable snippet), `max_file_size_mb` (0 = unlimited; >32 MB text is streamed line-by-line, >32 MB binary + regex is scanned whole-file within the `max_file_size_mb` bound; no mmap). |
+| `grep` | Regex/literal search in files → `path:line:text`. `ignore_case`, `files_only`, `max`, `binary` (byte offset + printable snippet), `max_file_size_mb` (0 = unlimited; >32 MB text is streamed line-by-line, >32 MB binary + regex is scanned whole-file within a finite `max_file_size_mb`; the unlimited mode is rejected for binary + regex; reads are bounded and re-checked; no mmap). |
 | `read` | Print lines of a file: `head` / `tail` (seeks for large files) / `start`+`lines` / `all`; `number` adds line numbers. |
 | `index` | Scan a tree once into a SQLite snapshot (`db`); `exclude` prunes directories (repeatable glob). |
 | `diff` | Compare two index snapshots: added / removed / grew / shrank. |
@@ -197,6 +199,8 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 - `--elevate` on `run` triggers a UAC prompt; without it everything runs at the caller's integrity level.
 - MCP stdio limits: request lines ≤ 1 MiB, result text ≤ 2 MiB (explicit truncation marker), ≤ 32 calls per `batch` (shared 2 MiB budget), ≤ 8 concurrent `tools/call`; `notifications/cancelled` stops a running `watch`/`run`.
 - `grep` never memory-maps files (streams/reads instead), so a log rotated/truncated by another process cannot raise `EXCEPTION_IN_PAGE_ERROR` in the server.
+- `run` uses a Job Object with `KILL_ON_JOB_CLOSE`; closing MCP stdin cancels in-flight tools and waits for workers, so spawned processes are not left orphaned.
+- `install.ps1` never regex-edits TOML: `install_helper.py` scans top-level TOML table headers outside strings/comments, replaces only the real `[mcp_servers.ff]` table, reparses and compares the rest of the config, and writes atomically. CC Switch registration fails by default when the DB, Python 3.11+, or `enabled_codex` column is missing; only `-SkipCcSwitch` skips it.
 
 ## Tests
 
@@ -204,7 +208,7 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-69 checks: MCP protocol negotiation / tool schema / stdin guards, MCP hardening (oversized request line, result/batch byte caps, async `watch`, `notifications/cancelled` for `watch`/`run`, streaming `fetch`), filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), cwd-hijack, grep boundary/empty-pattern and >32 MB binary cross-chunk regressions, query read-only (ATTACH / VACUUM INTO), run tree-timeout, restart creation-time kill, time formatting / `--since` parsing, install.ps1 config convergence + CC Switch upsert, and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Needs a Windows desktop session; no admin rights required.
+78 checks: MCP protocol negotiation / tool schema / stdin guards, MCP hardening (oversized request line, result/batch byte caps, valid JSON + `truncated` flags for large batches, async `watch`, `notifications/cancelled` for `watch`/`run`, stdin-EOF cleanup without orphaned `run` children, streaming `fetch`), filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), cwd-hijack, grep boundary/empty-pattern, >32 MB binary cross-chunk and unlimited-mode rejection regressions, query read-only (ATTACH / VACUUM INTO), run tree-timeout, restart creation-time kill, time formatting / `--since` parsing, install.ps1 TOML-safe convergence + CC Switch upsert/fail-by-default checks, and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Needs a Windows desktop session; no admin rights required.
 
 ## Keywords / topics
 

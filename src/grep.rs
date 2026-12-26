@@ -1,4 +1,4 @@
-// grep.rs — cmd_grep: literal (memmem) + regex (bytes regex) search, mmap fast path.
+// grep.rs — cmd_grep: literal (memmem) + regex (bytes regex) search, bounded reads (no mmap).
 use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -58,6 +58,7 @@ struct GrepState {
     skip_bin: u64,
     skip_large: u64,
     stop: bool,
+    fatal: Option<String>,
 }
 
 fn add_row(
@@ -441,6 +442,10 @@ fn grep_one_file(
     scratch: &mut [u8],
     st: &mut GrepState,
 ) {
+    if crate::mcp::cancel_requested() {
+        st.stop = true;
+        return;
+    }
     let path_s = p.to_string_lossy().into_owned();
     let mut f = match File::open(p) {
         Ok(f) => f,
@@ -483,6 +488,10 @@ fn grep_one_file(
                 let keep = std::cmp::max(2048, 2 * nd.len() + 16);
                 let mut last_end: i64 = -1;
                 loop {
+                    if crate::mcp::cancel_requested() {
+                        st.stop = true;
+                        break;
+                    }
                     let mut chunk = vec![0u8; ch];
                     let mut k = 0usize;
                     while k < ch {
@@ -545,12 +554,28 @@ fn grep_one_file(
                     }
                 }
             } else {
-                // big binary + regex: read the whole file (already bounded by
-                // max_file_size, default 64 MiB) so a match spanning any chunk
-                // boundary is found. A fixed-carry chunked scan silently dropped
-                // long matches (e.g. A{3000} straddling a 4 MiB chunk edge).
-                let mut data: Vec<u8> = Vec::with_capacity((size as usize).min(64 << 20));
-                if f.read_to_end(&mut data).is_err() {
+                // big binary + regex: a full-file scan is the only way to guarantee
+                // matches spanning arbitrary chunk edges. It needs a finite size cap:
+                // reject unlimited mode explicitly rather than loading any-size files.
+                let Some(cap) = st.maxb else {
+                    st.fatal = Some(
+                        "ff grep: max_file_size_mb=0 (unlimited) is not supported for >32 MB binary files with regex patterns; use a literal pattern or set a finite max_file_size_mb".to_string(),
+                    );
+                    st.stop = true;
+                    return;
+                };
+                // Re-check real bytes while reading (metadata() may be stale if the
+                // file is still growing); never read more than cap+1 bytes.
+                let mut data: Vec<u8> = Vec::with_capacity((size.min(cap)).min(64 << 20) as usize);
+                if (&mut f)
+                    .take(cap.saturating_add(1))
+                    .read_to_end(&mut data)
+                    .is_err()
+                {
+                    return;
+                }
+                if data.len() as u64 > cap {
+                    st.skip_large += 1;
                     return;
                 }
                 grep_scan_regex(
@@ -722,12 +747,17 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
         skip_bin: 0,
         skip_large: 0,
         stop: false,
+        fatal: None,
     };
 
     // Reused 8 KiB head buffer: avoid a fresh allocation + zeroing per file.
     let mut scratch = vec![0u8; 8192];
 
     'outer: for root in &paths {
+        if crate::mcp::cancel_requested() {
+            st.stop = true;
+            break 'outer;
+        }
         let is_file = fs::metadata(root).map(|m| m.is_file()).unwrap_or(false);
         if is_file {
             grep_one_file(
@@ -747,6 +777,10 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
             let abs_root = py_abspath(root);
             let files: Vec<PathBuf> = walk_files(&abs_root);
             for fp in &files {
+                if crate::mcp::cancel_requested() {
+                    st.stop = true;
+                    break 'outer;
+                }
                 grep_one_file(
                     fp,
                     re.as_ref(),
@@ -761,6 +795,10 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
                 }
             }
         }
+    }
+
+    if let Some(msg) = st.fatal.take() {
+        return Err(msg);
     }
 
     if st.skip_bin > 0 || st.skip_large > 0 {

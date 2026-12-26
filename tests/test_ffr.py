@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 
 EXE = sys.argv[1] if len(sys.argv) > 1 else "ffr.exe"
 TMP = tempfile.mkdtemp(prefix="ff-test-")
@@ -308,7 +309,26 @@ def main():
     text, is_err = m.tool("read", {"path": capf, "all": True}, timeout=20)
     check("mcp result bytes capped with truncation marker", (not is_err) and "output truncated" in text and len(text) <= 2 * 1024 * 1024 + 300, (is_err, len(text), text[-120:]))
     text, is_err = m.tool("batch", {"calls": [{"tool": "read", "args": {"path": capf}}] * 3}, timeout=30)
-    check("mcp batch output shares a byte budget", len(text) <= 2 * 1024 * 1024 + 600 and ("output truncated" in text or "batch output limit" in text), (len(text), text[-120:]))
+    bdoc = {}
+    try:
+        bdoc = json.loads(text)
+    except Exception:
+        pass
+    bitems = bdoc.get("results", []) if isinstance(bdoc, dict) else []
+    check("mcp batch truncation stays valid JSON with truncated flags",
+          len(text) <= 2 * 1024 * 1024 and bdoc.get("truncated") is True
+          and len(bitems) == 3 and all(r.get("truncated") is True and isinstance(r.get("text"), str) for r in bitems),
+          (len(text), [r.get("truncated") for r in bitems], text[-100:]))
+    rc, out, err = run_cli(["call", "batch", json.dumps({"calls": [{"tool": "read", "args": {"path": capf}}] * 3})], timeout=30)
+    cdoc = {}
+    try:
+        cdoc = json.loads(out.decode("utf-8", "replace"))
+    except Exception:
+        pass
+    check("ffr call batch truncation stays valid JSON",
+          rc == 0 and len(out) <= 2 * 1024 * 1024 + 1 and cdoc.get("truncated") is True
+          and len(cdoc.get("results", [])) == 3 and all(r.get("truncated") is True for r in cdoc.get("results", [])),
+          (rc, len(out), out[-120:], err[:100]))
 
     m.rid += 1
     wid = m.rid
@@ -408,6 +428,14 @@ def main():
         f.write(b"A" * 3000)
     rc, out, err = run_cli(["grep", "A{3000}", bb, "--binary"], timeout=60)
     check("grep big binary regex finds cross-chunk match", rc == 0 and b":4191704:" in out, (rc, out[:120], err[:120]))
+    rc, out, err = run_cli(["grep", "A{3000}", bb, "--binary", "--max-file-size", "0"], timeout=30)
+    check("grep unlimited binary regex rejected", rc == 1 and b"max_file_size_mb=0" in err, (rc, err[:160]))
+    m = Mcp()
+    m.init("2025-03-26")
+    text, is_err = m.tool("grep", {"pattern": "A{3000}", "path": bb, "binary": True, "max_file_size_mb": 0}, timeout=10)
+    alive = m.req("ping", timeout=5) is not None
+    m.close()
+    check("mcp grep unlimited binary regex rejected, server alive", is_err and "max_file_size_mb=0" in text and alive, (is_err, text[:160]))
 
     ep = os.path.join(TMP, "empty-pat.txt")
     open(ep, "wb").write(b"abc\n")
@@ -471,6 +499,35 @@ def main():
         rp.kill()
     check("restart kills by held handle (json)", rc == 0 and dead and rj.get("kill", [{}])[0].get("ok") is True, (rc, out[:160], err[:100]))
 
+    # ---------- MCP stdin EOF cancels a running run child (no orphan) ----------
+    orphan = os.path.join(TMP, "ffrorphan.exe")
+    shutil.copyfile(r"C:\Windows\System32\ping.exe", orphan)
+    me = Mcp()
+    me.init("2025-03-26")
+    me.send({"jsonrpc": "2.0", "id": 88001, "method": "tools/call",
+             "params": {"name": "run", "arguments": {"cmd": [orphan, "-n", "40", "127.0.0.1"], "shell": "none"}}})
+    time.sleep(0.8)
+
+    def _proc_running(img):
+        tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + img, "/NH"], capture_output=True, text=True).stdout
+        return img.lower() in tl.lower()
+
+    was_running = _proc_running("ffrorphan.exe")
+    t0 = time.time()
+    me.p.stdin.close()
+    try:
+        rc_eof = me.p.wait(timeout=6)
+    except subprocess.TimeoutExpired:
+        rc_eof = None
+        me.p.kill()
+    eof_el = time.time() - t0
+    time.sleep(0.2)
+    still_running = _proc_running("ffrorphan.exe")
+    if still_running:
+        subprocess.run(["taskkill", "/IM", "ffrorphan.exe", "/F"], capture_output=True)
+    check("mcp EOF exits promptly", was_running and rc_eof == 0 and eof_el < 5.0, (was_running, rc_eof, round(eof_el, 2)))
+    check("mcp EOF cancels run child (no orphan)", was_running and not still_running, (was_running, still_running))
+
     # ---------- time formatting + --since parsing (Win32 tz, no chrono) ----------
     tdir = os.path.join(TMP, "tfmt")
     os.makedirs(tdir, exist_ok=True)
@@ -506,8 +563,25 @@ def main():
     iccdb = os.path.join(inst_root, "cc.db")
     with open(iclaude, "w", encoding="utf-8") as f:
         json.dump({"mcpServers": {"other": {"command": "keep-me", "args": []}}, "theme": "dark"}, f)
-    with open(icodex, "w", encoding="utf-8") as f:
-        f.write('model = "x"\n\n[mcp_servers.other]\ncommand = "keep-me"\nargs = []\n\n[mcp_servers.ff]\ncommand = "C:/old/stale/ffr.exe"\nargs = ["mcp"]\n\n[profiles.dev]\nx = 1\n')
+    with open(icodex, "w", encoding="utf-8", newline="") as f:
+        f.write('model = "x"\n'
+                'developer_instructions = """\n'
+                'Example config (not a real table):\n'
+                '[mcp_servers.ff]\n'
+                'command = "fake/inside/string"\n'
+                'args = ["mcp"]\n'
+                '"""\n'
+                '\n'
+                '[mcp_servers.other]\n'
+                'command = "keep-me"\n'
+                'args = []\n'
+                '\n'
+                '[mcp_servers.ff]\n'
+                'command = "C:/old/stale/ffr.exe"\n'
+                'args = ["mcp"]\n'
+                '\n'
+                '[profiles.dev]\n'
+                'x = 1\n')
     con = sqlite3.connect(iccdb)
     con.execute("CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT NOT NULL, server_config TEXT NOT NULL, description, homepage, docs, tags TEXT NOT NULL DEFAULT '[]', enabled_claude BOOLEAN NOT NULL DEFAULT 0, enabled_codex BOOLEAN NOT NULL DEFAULT 0)")
     con.execute("INSERT INTO mcp_servers (id,name,server_config,tags,enabled_claude,enabled_codex) VALUES (?,?,?,?,?,?)", ("other", "other", '{"type":"stdio","command":"keep-me"}', "[]", 0, 1))
@@ -523,10 +597,6 @@ def main():
                                "-Exe", EXE, "-InstallDir", inst_dir, "-ClaudeConfig", iclaude,
                                "-CodexConfig", icodex, "-SkipPath", "-CcSwitchDb", iccdb],
                               capture_output=True, text=True, timeout=120, env=inst_env)
-
-    def _codex_ff_block(txt):
-        mm = re.search(r"(?ms)^[ \t]*\[mcp_servers\.ff\][ \t]*\r?\n.*?(?=^[ \t]*\[|\Z)", txt)
-        return mm.group(0) if mm else ""
 
     def _db_rows():
         cc = sqlite3.connect(iccdb)
@@ -548,11 +618,42 @@ def main():
           p1.returncode == 0 and c1.get("mcpServers", {}).get("ff", {}).get("command") == d1
           and c1.get("mcpServers", {}).get("other", {}).get("command") == "keep-me" and c1.get("theme") == "dark",
           (p1.returncode, p1.stdout[-200:], p1.stderr[-200:]))
-    ff_blk = _codex_ff_block(cx1)
-    check("install.ps1 converges stale Codex [mcp_servers.ff]",
-          ('command = "%s"' % d1f) in ff_blk and "C:/old/stale/ffr.exe" not in cx1
-          and "[mcp_servers.other]" in cx1 and 'command = "keep-me"' in cx1
-          and "[profiles.dev]" in cx1 and "x = 1" in cx1, cx1[:400])
+    d1c = {}
+    try:
+        d1c = tomllib.loads(cx1)
+    except Exception:
+        pass
+    ff_d1 = d1c.get("mcp_servers", {}).get("ff", {})
+    check("install.ps1 converges stale Codex [mcp_servers.ff] (TOML-safe)",
+          p1.returncode == 0 and isinstance(ff_d1, dict) and ff_d1.get("command") == d1f
+          and ff_d1.get("args") == ["mcp"]
+          and "fake/inside/string" in d1c.get("developer_instructions", "")
+          and "C:/old/stale/ffr.exe" not in cx1
+          and d1c.get("mcp_servers", {}).get("other", {}).get("command") == "keep-me"
+          and d1c.get("profiles", {}).get("dev", {}).get("x") == 1, cx1[:400])
+
+    helper_py = os.path.join(os.path.dirname(os.path.abspath(install_ps1)), "install_helper.py")
+    codex_fake = os.path.join(inst_root, "codex_fake_only.toml")
+    with open(codex_fake, "w", encoding="utf-8", newline="") as f:
+        f.write('developer_instructions = """\n'
+                '[mcp_servers.ff]\n'
+                'command = "still/fake"\n'
+                'args = ["mcp"]\n'
+                '"""\n'
+                '\n'
+                '[profiles.p]\n'
+                'y = 2\n')
+    hp = subprocess.run([sys.executable, helper_py, "codex", codex_fake, d1], capture_output=True, text=True, timeout=30)
+    hd = {}
+    try:
+        hd = tomllib.loads(open(codex_fake, encoding="utf-8").read())
+    except Exception:
+        pass
+    check("install helper adds real ff table after multiline-string sample",
+          hp.returncode == 0 and "still/fake" in hd.get("developer_instructions", "")
+          and hd.get("mcp_servers", {}).get("ff", {}).get("command") == d1f
+          and hd.get("profiles", {}).get("p", {}).get("y") == 2,
+          (hp.returncode, hp.stdout, hp.stderr[:200], hd))
     check("install.ps1 backs up replaced configs",
           any(x.startswith("claude.json.bak-") for x in os.listdir(inst_root))
           and any(x.startswith("codex.toml.bak-") for x in os.listdir(inst_root)),
@@ -579,7 +680,12 @@ def main():
     except Exception:
         c2 = {}
     cx2 = open(icodex, encoding="utf-8").read() if os.path.exists(icodex) else ""
-    ff_blk2 = _codex_ff_block(cx2)
+    d2c = {}
+    try:
+        d2c = tomllib.loads(cx2)
+    except Exception:
+        pass
+    ff_d2 = d2c.get("mcp_servers", {}).get("ff", {})
     r2 = None
     sc2 = {}
     try:
@@ -588,9 +694,39 @@ def main():
     except Exception:
         pass
     check("install.ps1 re-run converges Codex/Claude/CC Switch to new dir",
-          p2.returncode == 0 and ('command = "%s"' % d2f) in ff_blk2 and (d1f not in cx2)
+          p2.returncode == 0 and isinstance(ff_d2, dict) and ff_d2.get("command") == d2f
+          and ff_d2.get("args") == ["mcp"]
+          and "fake/inside/string" in d2c.get("developer_instructions", "")
+          and (d1f not in cx2)
           and c2.get("mcpServers", {}).get("ff", {}).get("command") == d2 and sc2.get("command") == d2,
           (p2.returncode, cx2[:200], c2.get("mcpServers", {}).get("ff")))
+
+    missing_db = os.path.join(inst_root, "nonexistent.db")
+    p_miss = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
+                             "-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst3"),
+                             "-SkipClaude", "-SkipCodex", "-SkipPath", "-CcSwitchDb", missing_db],
+                            capture_output=True, text=True, timeout=120, env=inst_env)
+    check("install.ps1 missing CC Switch DB fails by default",
+          p_miss.returncode != 0 and "CC Switch database not found" in (p_miss.stdout + p_miss.stderr),
+          (p_miss.returncode, p_miss.stdout[-160:], p_miss.stderr[-160:]))
+    p_skip = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
+                             "-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst4"),
+                             "-SkipClaude", "-SkipCodex", "-SkipPath", "-SkipCcSwitch"],
+                            capture_output=True, text=True, timeout=120, env=inst_env)
+    check("install.ps1 -SkipCcSwitch explicitly succeeds",
+          p_skip.returncode == 0, (p_skip.returncode, p_skip.stdout[-160:], p_skip.stderr[-160:]))
+    bad_db = os.path.join(inst_root, "cc_no_enabled.db")
+    bc = sqlite3.connect(bad_db)
+    bc.execute("CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT NOT NULL, server_config TEXT NOT NULL)")
+    bc.commit()
+    bc.close()
+    p_bad = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
+                            "-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst5"),
+                            "-SkipClaude", "-SkipCodex", "-SkipPath", "-CcSwitchDb", bad_db],
+                           capture_output=True, text=True, timeout=120, env=inst_env)
+    check("install.ps1 CC Switch schema without enabled_codex fails",
+          p_bad.returncode != 0 and "enabled_codex" in (p_bad.stdout + p_bad.stderr),
+          (p_bad.returncode, p_bad.stdout[-160:], p_bad.stderr[-220:]))
 
     # ---------- FFI smoke ----------
     rc, out, err = run_cli(["sysinfo", "--json"])

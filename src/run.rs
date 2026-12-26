@@ -20,11 +20,55 @@ mod winjob {
 
     pub struct Job(*mut c_void);
 
+    #[repr(C)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        _pad: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        _pad2: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimitInformation {
+        basic: BasicLimitInformation,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
         fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
         fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *mut c_void,
+            len: u32,
+        ) -> i32;
         fn CloseHandle(h: *mut c_void) -> i32;
     }
 
@@ -32,10 +76,27 @@ mod winjob {
         pub fn new() -> Option<Job> {
             let h = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
             if h.is_null() {
-                None
-            } else {
-                Some(Job(h))
+                return None;
             }
+            // Kill every remaining process when the last job handle closes (normal
+            // drop, MCP stdin EOF cleanup, or this process exiting/crashing).
+            let mut info: ExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    h,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &mut info as *mut ExtendedLimitInformation as *mut c_void,
+                    std::mem::size_of::<ExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(h);
+                }
+                return None;
+            }
+            Some(Job(h))
         }
         pub fn assign_child(&self, child: &std::process::Child) -> bool {
             use std::os::windows::io::AsRawHandle;
