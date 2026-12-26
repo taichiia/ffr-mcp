@@ -1,22 +1,79 @@
-# ffr-mcp — fast file search & Windows host-side MCP server
+# ffr-mcp — give your AI the Windows host
 
 **English** | [简体中文](README.zh-CN.md)
 
-`ffr-mcp` (binary `ffr`) is a **Model Context Protocol (MCP) server** + CLI for Windows: a fast file helper and host-side toolbox for AI agents. 36 MCP tools — file search (`ls`, `find`, `grep`, `du`, `report`, SQLite `index`/`query`/`diff`) and host actions (`run`, write, registry, services, ports, Event Log, screenshots, clipboard, windows, background jobs, app restart) — in a single ~4 MB Rust exe with ~10 ms startup and no runtime. Works with **Claude Desktop, Claude Code, Codex** and any MCP-capable client.
+[![CI](https://github.com/taichiia/ffr-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/taichiia/ffr-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/taichiia/ffr-mcp?style=flat-square)](https://github.com/taichiia/ffr-mcp/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
 
-- **MCP server over stdio** — `ffr.exe mcp` exposes **36 tools**: 14 read-only file/search tools plus 22 host-side tools that act outside the agent sandbox (run processes, edit files, read the registry / services / event log / TCP endpoints, take screenshots, manage background jobs, restart apps, …).
-- **CLI** with the same commands — `ffr.exe grep ERROR C:\logs --ignore-case`.
-- **One-shot caller** — `ffr.exe call TOOL '{json}'`.
+**Fast file search + 36 native Windows host tools over MCP — in one ~4 MB Rust exe with ~10 ms startup and zero runtime.**
 
-Everything is native Windows API (no Python/Electron runtime).
+`ffr-mcp` is a stdio MCP server and CLI for Claude Desktop, Claude Code, Codex and any MCP-capable client. Search files (`grep`, `find`, `report`, SQLite `index`/`query`/`diff`) and act on the host (`run`, registry, services, Event Log, TCP ports, windows, clipboard, screenshots, jobs, app restart) from one native Win32 binary. No Python, Node or Electron runtime.
+
+![ffr-mcp terminal demo — real ffr output for --version, grep, report, query and run](docs/demo.gif)
+
+## Quick start (3 steps)
+
+1. **Get `ffr.exe`.** Download the standalone binary from [Releases](https://github.com/taichiia/ffr-mcp/releases/latest) — or grab the zip with `install.ps1` included. Optional PowerShell download + SHA-256 check:
+
+    ```powershell
+    Invoke-WebRequest -UseBasicParsing https://github.com/taichiia/ffr-mcp/releases/latest/download/ffr.exe -OutFile ffr.exe
+    Invoke-WebRequest -UseBasicParsing https://github.com/taichiia/ffr-mcp/releases/latest/download/ffr.exe.sha256 -OutFile ffr.exe.sha256
+    (Get-FileHash .\ffr.exe -Algorithm SHA256).Hash.ToLower() -eq ((Get-Content .\ffr.exe.sha256) -split '\s+')[0]
+    ```
+
+2. **Add it to your MCP client.** Claude Desktop (`claude_desktop_config.json`):
+
+    ```json
+    {
+      "mcpServers": {
+        "ff": { "command": "C:\\path\\to\\ffr.exe", "args": ["mcp"] }
+      }
+    }
+    ```
+
+    Codex (`~/.codex/config.toml`) or another TOML-config client:
+
+    ```toml
+    [mcp_servers.ff]
+    command = 'C:\path\to\ffr.exe'
+    args = ["mcp"]
+    ```
+
+3. **Restart the app and ask.** For example: *"Use ff to find what is eating disk space in C:\logs and show the biggest files."*
+
+`ffr.exe` needs no Rust, Python, Node or runtime. Want the installer to copy it to `%LOCALAPPDATA%\Programs\ffr`, update `PATH`, and wire up Claude Desktop, Codex and CC Switch? See [One-click deploy](#one-click-deploy-windows) below (Python 3.11+ is required for the Codex/CC Switch steps).
+
+## Real use cases
+
+| Ask your agent | ffr tools it uses |
+|---|---|
+| "What is eating disk space on D:?" | `report`, `big`, `du --db`, `index` |
+| "Which errors hit the app since last night?" | `eventlog --since ... --level 2 --messages` |
+| "Which process is holding `C:\data\app.db` open?" | `handles` → `run` / `restart` |
+| "Who is listening on port 8080?" | `net --listen`, `svc`, `run` |
+| "Find every TODO in this repo and patch the config." | `grep`, `read`, `write --old --new` |
+| "Restart the frozen app when I'm done." | `restart` (creation-time verified, delayed relaunch) |
+| "Capture what is on screen and list open windows." | `screen`, `windows`, `clip` |
 
 ## Why ffr
 
-- **Fast**: ~10 ms process startup (faster than `findstr`), streaming `grep` that beats `findstr` on big logs and on thousands of small files, `report` in a single pass instead of five scans.
-- **One binary, zero runtime**: native Win32 APIs throughout (ReadDirectoryChangesW, NTFS USN journal, Restart Manager, wevtapi, IP Helper, Shell/COM-free activations …) — no Python/Node/Electron stack.
-- **36 tools in one MCP server**: everything an agent needs beyond the sandbox — files & search, SQLite snapshots (`index`/`diff`/`query`), process execution, registry, services, TCP table, event log, windows, clipboard, screenshots, scheduled tasks, background jobs, app restart.
-- **Built for huge trees**: `--budget/--state` pause+resume, timeouts, per-file streaming (no whole-file loads), capped output, reverse-chunk log tails.
-- **Agent-friendly output**: bare TAB rows by default, `--json`/`--jsonl`/`--tsv` + `--fields`, stable exit codes (`0` ok / `1` error / `3` no match), `batch` to pack several calls into one round trip.
+- **Native Windows, not a wrapper**: Win32 APIs throughout (ReadDirectoryChangesW, NTFS USN journal, Restart Manager, Event Log, IP Helper, Shell) — no PowerShell spawn per file, no Python/Node runtime.
+- **Fast**: ~10 ms process startup, streaming `grep`, single-pass `report`, SQLite snapshots (`index`/`query`/`diff`), reverse-chunk log tails. See the [benchmark chart](docs/benchmark.png).
+- **One binary, 36 typed tools**: 14 read-only file/search tools + 22 host-side tools (`run`, `write`, registry, services, TCP table, Event Log, windows, clipboard, screenshots, scheduled tasks, background jobs, app restart).
+- **Built for agents**: TAB/JSON/JSONL/TSV output, stable exit codes, `batch`, cancellable calls, 2 MiB result cap, `--budget`/`--state` pause/resume, and PID-reuse-safe job/restart handling.
+
+## How it compares
+
+| | Built-in filesystem MCP | Shell / PowerShell wrapper | **ffr-mcp** |
+|---|---|---|---|
+| File access | Read/write plus file-name search | Via shell commands | 14 typed tools: bounded `read`, atomic `write`, byte-exact patch, move/copy/delete |
+| Content search & snapshots | No content grep or SQLite index | Depends on shell commands | Streaming `grep`, `find`, one-pass `report`, SQLite `index`/`diff`/`query` |
+| Windows host actions | None | Commands/scripts with unstructured output | Typed registry, services, Event Log, TCP ports, handles, windows, clipboard, screenshots, jobs, restart |
+| Runtime | Node.js | PowerShell / Python / Node | One ~4 MB Rust exe, no runtime |
+| Startup | Runtime + script startup | Shell startup per call | ~10 ms |
+| Interfaces | MCP only | Varies | MCP server + CLI + one-shot `call` |
 
 ## Requirements
 

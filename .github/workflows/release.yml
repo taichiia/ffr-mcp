@@ -1,0 +1,70 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Check and test
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $dist = "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\ffr.exe "$dist\ffr.exe"
+          Copy-Item install.ps1, install_helper.py, README.md, README.zh-CN.md, CHANGELOG.md, LICENSE -Destination $dist
+          Copy-Item docs -Destination $dist -Recurse
+          $exeHash = (Get-FileHash "$dist\ffr.exe" -Algorithm SHA256).Hash.ToLower()
+          "$exeHash  ffr.exe" | Set-Content -Encoding ascii "$dist\ffr.exe.sha256"
+          $zipName = "ffr-mcp-$tag-win64.zip"
+          Compress-Archive -Path "$dist\*" -DestinationPath $zipName
+          $zipHash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
+          "$zipHash  $zipName" | Set-Content -Encoding ascii "$zipName.sha256"
+          @'
+          ## Windows x64 release
+
+          Single native executable, no runtime required. This release is unsigned: verify the SHA-256 before running.
+
+          - `ffr.exe` — standalone binary (~4 MB)
+          - `ffr-mcp-*-win64.zip` — binary + `install.ps1` + `install_helper.py` + docs
+          - `*.sha256` — SHA-256 checksums
+
+          Quick start: download `ffr.exe`, add it to your MCP client config, and restart. See the README for the 3-step setup.
+          '@ | Set-Content -Encoding utf8 RELEASE_NOTES.md
+          Get-Content "$dist\ffr.exe.sha256"
+          Get-Content "$zipName.sha256"
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zipName = "ffr-mcp-$tag-win64.zip"
+          gh release create $tag "dist/ffr.exe" "dist/ffr.exe.sha256" $zipName "$zipName.sha256" --title "ffr-mcp $tag" --notes-file RELEASE_NOTES.md --verify-tag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

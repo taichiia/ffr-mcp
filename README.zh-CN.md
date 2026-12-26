@@ -1,24 +1,79 @@
-# ffr-mcp — 快速文件搜索与 Windows 主机侧 MCP 服务器
+# ffr-mcp — 给你的 AI 一个 Windows 主机工具箱
 
 [English](README.md) | **简体中文**
 
-`ffr-mcp`（二进制名 `ffr`）是面向 AI Agent 的 Windows **MCP（Model Context Protocol）服务器** + CLI：一个快速文件助手，也是沙箱之外的主机侧工具箱。单个 ~4 MB 的 Rust 可执行文件、~10 ms 启动、零运行时依赖，提供 **36 个 MCP 工具** —— 文件搜索（`ls`、`find`、`grep`、`du`、`report`、SQLite `index`/`query`/`diff`）与主机操作（`run`、写文件、注册表、服务、TCP 端口、事件日志、截图、剪贴板、窗口、后台任务、重启应用）。适配 **Claude Desktop、Claude Code、Codex** 以及任何支持 MCP 的客户端。
+[![CI](https://github.com/taichiia/ffr-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/taichiia/ffr-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/taichiia/ffr-mcp?style=flat-square)](https://github.com/taichiia/ffr-mcp/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
 
-它有三种形态：
+**快速文件搜索 + 36 个原生 Windows 主机工具，通过 MCP 暴露 —— 单个 ~4 MB Rust exe，~10 ms 启动，零运行时依赖。**
 
-- **stdio MCP 服务器** — `ffr.exe mcp` 暴露 **36 个工具**：14 个只读文件/搜索工具 + 22 个主机侧工具（在 Agent 沙箱之外执行进程、编辑文件、读注册表/服务/事件日志/TCP 端口、截图、后台任务、重启应用…）。
-- **命令行** — 与 MCP 工具同名的命令：`ffr.exe grep ERROR C:\logs --ignore-case`。
-- **单次调用** — `ffr.exe call TOOL '{json}'`。
+`ffr-mcp` 是面向 Claude Desktop、Claude Code、Codex 以及所有支持 MCP 的客户端的 stdio MCP 服务器 + CLI。一个原生 Win32 可执行文件即可搜索文件（`grep`、`find`、`report`、SQLite `index`/`query`/`diff`）并在主机上操作（`run`、注册表、服务、事件日志、TCP 端口、窗口、剪贴板、截图、后台任务、重启应用）。不需要 Python、Node 或 Electron 运行时。
 
-全原生 Windows API 实现（无 Python/Electron/Node 运行时）。
+![ffr-mcp 终端演示 —— --version、grep、report、query、run 的真实输出](docs/demo.gif)
+
+## 快速开始（三步）
+
+1. **获取 `ffr.exe`。** 从 [Releases](https://github.com/taichiia/ffr-mcp/releases/latest) 下载独立二进制，或下载包含 `install.ps1` 的 zip。可选：用 PowerShell 下载并校验 SHA-256：
+
+    ```powershell
+    Invoke-WebRequest -UseBasicParsing https://github.com/taichiia/ffr-mcp/releases/latest/download/ffr.exe -OutFile ffr.exe
+    Invoke-WebRequest -UseBasicParsing https://github.com/taichiia/ffr-mcp/releases/latest/download/ffr.exe.sha256 -OutFile ffr.exe.sha256
+    (Get-FileHash .\ffr.exe -Algorithm SHA256).Hash.ToLower() -eq ((Get-Content .\ffr.exe.sha256) -split '\s+')[0]
+    ```
+
+2. **写入 MCP 客户端配置。** Claude Desktop（`claude_desktop_config.json`）：
+
+    ```json
+    {
+      "mcpServers": {
+        "ff": { "command": "C:\\path\\to\\ffr.exe", "args": ["mcp"] }
+      }
+    }
+    ```
+
+    Codex（`~/.codex/config.toml`）或其他 TOML 客户端：
+
+    ```toml
+    [mcp_servers.ff]
+    command = 'C:\path\to\ffr.exe'
+    args = ["mcp"]
+    ```
+
+3. **重启应用并提问。** 例如：*“用 ff 看看 C:\logs 里什么占了磁盘，并列出最大的文件。”*
+
+`ffr.exe` 本体不需要 Rust、Python、Node 或任何运行时。想用安装器把它复制到 `%LOCALAPPDATA%\Programs\ffr`、更新 `PATH` 并自动配置 Claude Desktop、Codex 和 CC Switch？请看下文的 **一键部署（Windows）**（Codex/CC Switch 步骤需要 Python 3.11+）。
+
+## 真实使用场景
+
+| 你可以这样问 Agent | 用到的 ffr 工具 |
+|---|---|
+| “D 盘到底被什么占满了？” | `report`、`big`、`du --db`、`index` |
+| “昨晚以来应用报了什么错？” | `eventlog --since ... --level 2 --messages` |
+| “哪个进程占着 `C:\data\app.db`？” | `handles` → `run` / `restart` |
+| “8080 端口是谁在监听？” | `net --listen`、`svc`、`run` |
+| “找出仓库里所有 TODO，并改掉配置。” | `grep`、`read`、`write --old --new` |
+| “干完活后把卡死的应用重启。” | `restart`（校验创建时间，延迟重拉） |
+| “截屏，并列出当前打开的窗口。” | `screen`、`windows`、`clip` |
 
 ## 为什么选 ffr
 
-- **快**：进程启动 ~10 ms（比 `findstr` 还快）；流式 `grep` 在大日志和上千个小文件上都快于 `findstr`；`report` 一次遍历给出全部结论（不用扫五遍）。
-- **单文件、零运行时**：原生 Win32 API（ReadDirectoryChangesW、NTFS USN 日志、Restart Manager、wevtapi、IP Helper、Shell 激活…），不依赖 Python/Node/Electron。
-- **一个 MCP 服务器 36 个工具**：Agent 在沙箱外需要的全套能力 —— 文件与搜索、SQLite 快照（`index`/`diff`/`query`）、进程执行、注册表、服务、TCP 端口表、事件日志、窗口、剪贴板、截图、计划任务、后台任务、重启应用。
-- **面向超大目录**：`--budget/--state` 断点续扫、超时、逐文件流式处理（不整文件读入）、输出封顶、日志反向分块尾读。
-- **对 Agent 友好的输出**：默认裸 TAB 行，`--json`/`--jsonl`/`--tsv` + `--fields`；稳定退出码（`0` 成功 / `1` 出错 / `3` 无匹配）；`batch` 一次往返打包多个调用。
+- **原生 Windows，不是壳**：全程 Win32 API（ReadDirectoryChangesW、NTFS USN 日志、Restart Manager、事件日志、IP Helper、Shell）—— 不会每个文件都起一次 PowerShell，也不需要 Python/Node 运行时。
+- **快**：~10 ms 进程启动、流式 `grep`、一次遍历的 `report`、SQLite 快照（`index`/`query`/`diff`）、反向分块日志尾读。见 [基准对比图](docs/benchmark.png)。
+- **单文件，36 个类型化工具**：14 个只读文件/搜索工具 + 22 个主机侧工具（`run`、`write`、注册表、服务、TCP 端口表、事件日志、窗口、剪贴板、截图、计划任务、后台任务、重启应用）。
+- **为 Agent 设计**：TAB/JSON/JSONL/TSV 输出、稳定退出码、`batch`、可取消调用、2 MiB 结果上限、`--budget`/`--state` 断点续扫，以及 PID 复用安全的 job/restart 处理。
+
+## 方案对比
+
+| | 内置 filesystem MCP | Shell / PowerShell 包装 | **ffr-mcp** |
+|---|---|---|---|
+| 文件访问 | 读写 + 文件名搜索 | 通过 shell 命令 | 14 个类型化工具：有界 `read`、原子 `write`、字节级补丁、移动/复制/删除 |
+| 内容搜索与快照 | 没有内容 grep 或 SQLite 索引 | 取决于 shell 命令 | 流式 `grep`、`find`、单遍 `report`、SQLite `index`/`diff`/`query` |
+| Windows 主机操作 | 无 | 命令/脚本，输出非结构化 | 类型化注册表、服务、事件日志、TCP 端口、文件占用、窗口、剪贴板、截图、后台任务、重启 |
+| 运行时 | Node.js | PowerShell / Python / Node | 单个 ~4 MB Rust exe，零运行时 |
+| 启动 | 运行时 + 脚本启动 | 每次调用都要起 shell | ~10 ms |
+| 接口 | 仅 MCP | 不统一 | MCP 服务器 + CLI + 单次 `call` |
 
 ## 环境要求
 

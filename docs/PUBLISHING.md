@@ -37,3 +37,10 @@ git push -u origin main
 
 After the repo exists: set the **About** description above, add the **topics** above, and (optionally)
 attach a built `ffr.exe` to a GitHub Release (v3.3.0) — binaries are intentionally not committed.
+
+
+## Release workflow
+
+- Push a version tag (`v*`, e.g. `git tag v3.3.0 && git push origin v3.3.0`). `.github/workflows/release.yml` runs fmt/clippy/tests, builds the locked release, packages `ffr-mcp-<tag>-win64.zip`, writes `ffr.exe.sha256` and creates the GitHub Release with `ffr.exe`, the zip and both checksum files.
+- `docs/demo.gif` is the terminal demo embedded at the top of both READMEs.
+- `docs/social-preview.png` is the 1280×640 social preview image to upload in Settings → General → Social preview (GitHub does not read it from the repo automatically).
