@@ -22,9 +22,15 @@ jobs:
       - name: Format check
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Build
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash target\x86_64-pc-windows-msvc\release\ffr.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  ffr.exe" | Set-Content -Encoding ascii target\x86_64-pc-windows-msvc\release\ffr.exe.sha256
+          Get-Content target\x86_64-pc-windows-msvc\release\ffr.exe.sha256
       - name: Test
         run: python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
       - name: Audit (RustSec advisories)

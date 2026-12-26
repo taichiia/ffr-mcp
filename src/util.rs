@@ -1,6 +1,7 @@
 // util.rs — shared helpers: Args, value formatting, output emission (text/json/jsonl/tsv).
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -111,6 +112,110 @@ impl Args {
             _ => Vec::new(),
         }
     }
+}
+
+/// Atomically replace (or create) a file: write a fresh temp file in the same
+/// directory, fsync it, then rename/replace.  On failure the original target is
+/// left untouched and the temp file is removed.
+pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.fftmp-{}-{}", fname, std::process::id(), seq));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let wr = (|| -> std::io::Result<()> {
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = wr {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(windows)]
+    let out = {
+        use std::os::windows::ffi::OsStrExt;
+        fn wide(p: &Path) -> Vec<u16> {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let src = wide(&tmp);
+        let dst = wide(path);
+        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0x1 | 0x8) };
+        if ok == 0 {
+            let e = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        } else {
+            Ok(())
+        }
+    };
+    #[cfg(not(windows))]
+    let out = std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    });
+    out
+}
+
+/// Read one line into `buf` without ever retaining more than `limit` bytes.
+/// The remainder of an oversized line is drained from `reader`; returns
+/// (bytes consumed from the stream, whether the line was truncated).
+pub fn read_line_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<(usize, bool)> {
+    buf.clear();
+    let limit = limit.max(1);
+    let mut total = 0usize;
+    let mut truncated = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            break;
+        }
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let n = nl.map(|p| p + 1).unwrap_or(avail.len());
+        if buf.len() < limit {
+            let take = std::cmp::min(n, limit - buf.len());
+            buf.extend_from_slice(&avail[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+        reader.consume(n);
+        total += n;
+        if nl.is_some() {
+            break;
+        }
+    }
+    Ok((total, truncated))
 }
 
 /// Validate --budget (seconds): must be finite and in 0..=86400; 0 means no budget.

@@ -1,13 +1,15 @@
 // grep.rs — cmd_grep: literal (memmem) + regex (bytes regex) search, bounded reads (no mmap).
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
-use crate::fsops::{py_abspath, walk_files};
-use crate::util::{Args, CmdResult, Ctx};
+use crate::fsops::{py_abspath, reject_device_path, walk_files_visit};
+use crate::util::{read_line_bounded, Args, CmdResult, Ctx};
 
 const BIG: u64 = 32 * 1024 * 1024;
+const LINE_LIMIT: usize = 4 * 1024 * 1024;
 
 fn is_literal_pattern(pat: &str) -> bool {
     // same definition as Python's re.escape(p) == p (Python 3.7+ escape set)
@@ -15,19 +17,23 @@ fn is_literal_pattern(pat: &str) -> bool {
     !pat.chars().any(|c| SPECIALS.contains(c))
 }
 
-fn latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&c| c as char).take(1000).collect()
-}
-
 fn text_of(slice: &[u8], binary: bool) -> String {
     if binary {
-        latin1(slice)
+        if slice.len() <= 1000 {
+            slice.iter().map(|&c| c as char).collect()
+        } else {
+            let mut s: String = slice.iter().take(1000).map(|&c| c as char).collect();
+            s.push_str("...[truncated]");
+            s
+        }
     } else {
         let s = String::from_utf8_lossy(slice);
         if s.chars().count() <= 1000 {
             s.into_owned()
         } else {
-            s.chars().take(1000).collect()
+            let mut out: String = s.chars().take(1000).collect();
+            out.push_str("...[truncated]");
+            out
         }
     }
 }
@@ -49,20 +55,43 @@ fn bin_snippet(data: &[u8], m: usize) -> String {
         .collect()
 }
 
-struct GrepState {
-    rows: Vec<(String, usize, String)>,
+struct GrepState<'a> {
+    out: &'a mut dyn Write,
+    seen: HashSet<String>,
+    count: u64,
     files_only: bool,
     max: usize,
     binary: bool,
     maxb: Option<u64>,
     skip_bin: u64,
     skip_large: u64,
+    long_lines: u64,
     stop: bool,
     fatal: Option<String>,
 }
 
+fn record_row(st: &mut GrepState<'_>, path: &str, line: usize, text: String) {
+    st.count += 1;
+    if st.files_only {
+        if st.seen.contains(path) {
+            // already printed for this path
+        } else {
+            if st.seen.len() < 100_000 {
+                st.seen.insert(path.to_string());
+            }
+            let _ = writeln!(st.out, "{}", path);
+        }
+    } else {
+        let _ = writeln!(st.out, "{}:{}:{}", path, line, text);
+    }
+    if st.max > 0 && st.count >= st.max as u64 {
+        st.stop = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn add_row(
-    st: &mut GrepState,
+    st: &mut GrepState<'_>,
     path: &str,
     data: &[u8],
     ls: usize,
@@ -74,11 +103,8 @@ fn add_row(
     while end > ls && data[end - 1] == b'\r' {
         end -= 1;
     }
-    st.rows
-        .push((path.to_string(), line, text_of(&data[ls..end], binary)));
-    if st.max > 0 && st.rows.len() >= st.max {
-        st.stop = true;
-    }
+    let text = text_of(&data[ls..end], binary);
+    record_row(st, path, line, text);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -88,7 +114,7 @@ fn grep_scan_literal(
     ic: bool,
     binary: bool,
     path: &str,
-    st: &mut GrepState,
+    st: &mut GrepState<'_>,
 ) {
     let hay: Cow<[u8]> = if ic {
         Cow::Owned(data.to_ascii_lowercase())
@@ -108,12 +134,8 @@ fn grep_scan_literal(
             if m >= n {
                 break;
             }
-            st.rows.push((path.to_string(), m, bin_snippet(data, m)));
-            if st.files_only {
-                break;
-            }
-            if st.max > 0 && st.rows.len() >= st.max {
-                st.stop = true;
+            record_row(st, path, m, bin_snippet(data, m));
+            if st.files_only || st.stop {
                 break;
             }
             pos = m + std::cmp::max(1, needle.len());
@@ -261,7 +283,7 @@ fn grep_scan_regex(
     pf: Option<&Prefilter>,
     binary: bool,
     path: &str,
-    st: &mut GrepState,
+    st: &mut GrepState<'_>,
 ) {
     let n = data.len();
     if binary {
@@ -283,12 +305,8 @@ fn grep_scan_regex(
                 None => break,
             };
             let ms = mm.start();
-            st.rows.push((path.to_string(), ms, bin_snippet(data, ms)));
-            if st.files_only {
-                break;
-            }
-            if st.max > 0 && st.rows.len() >= st.max {
-                st.stop = true;
+            record_row(st, path, ms, bin_snippet(data, ms));
+            if st.files_only || st.stop {
                 break;
             }
             let next = mm.end().max(ms + 1);
@@ -349,7 +367,7 @@ fn grep_scan_regex_parallel(
     pf: &Prefilter,
     binary: bool,
     path: &str,
-    st: &mut GrepState,
+    st: &mut GrepState<'_>,
 ) -> bool {
     let n = data.len();
     if binary || st.files_only || st.max > 0 || n < 4 * 1024 * 1024 {
@@ -440,7 +458,7 @@ fn grep_one_file(
     needle: &Option<Vec<u8>>,
     ic: bool,
     scratch: &mut [u8],
-    st: &mut GrepState,
+    st: &mut GrepState<'_>,
 ) {
     if crate::mcp::cancel_requested() {
         st.stop = true;
@@ -507,35 +525,26 @@ fn grep_one_file(
                     let mut data = Vec::with_capacity(carry.len() + k);
                     data.extend_from_slice(&carry);
                     data.extend_from_slice(&chunk[..k]);
+                    let hay: Option<Vec<u8>> = if ic {
+                        Some(data.to_ascii_lowercase())
+                    } else {
+                        None
+                    };
+                    let hay_slice: &[u8] = hay.as_deref().unwrap_or(&data);
                     let mut pos = 0usize;
                     let mut hit_files_only = false;
                     while pos <= data.len() && !st.stop {
-                        let rel = match memchr::memmem::find(&data[pos..], nd) {
+                        let rel = match memchr::memmem::find(&hay_slice[pos..], nd) {
                             Some(r) => r,
                             None => break,
                         };
                         let m = pos + rel;
                         let off = base + m;
                         if (off as i64) >= last_end {
-                            let a = m.saturating_sub(20);
-                            let b = std::cmp::min(data.len(), m + 80);
-                            let snip: String = data[a..b]
-                                .iter()
-                                .map(|&c| {
-                                    if (32..127).contains(&c) {
-                                        c as char
-                                    } else {
-                                        '.'
-                                    }
-                                })
-                                .collect();
-                            st.rows.push((path_s.clone(), off, snip));
+                            record_row(st, &path_s, off, bin_snippet(&data, m));
                             last_end = (base + m + nd.len()) as i64;
-                            if st.max > 0 && st.rows.len() >= st.max {
-                                st.stop = true;
-                            }
-                            if st.files_only {
-                                hit_files_only = true;
+                            if st.files_only || st.stop {
+                                hit_files_only = st.files_only;
                                 break;
                             }
                             pos = m + std::cmp::max(1, nd.len());
@@ -588,24 +597,32 @@ fn grep_one_file(
                 );
             }
         } else {
-            // big text: stream lines
+            // big text: stream lines (each line capped so a giant line cannot
+            // allocate an unbounded buffer; the remainder is drained)
             let mut br = BufReader::with_capacity(1 << 20, f);
             let mut raw: Vec<u8> = Vec::new();
             let mut lineno = 0usize;
             loop {
-                raw.clear();
-                match br.read_until(b'\n', &mut raw) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                if crate::mcp::cancel_requested() {
+                    st.stop = true;
+                    break;
+                }
+                let (n, trunc) = match read_line_bounded(&mut br, &mut raw, LINE_LIMIT) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                if trunc {
+                    st.long_lines += 1;
                 }
                 lineno += 1;
                 let hit = if let Some(nd) = needle {
                     if ic {
-                        nd.is_empty()
-                            || raw
-                                .to_ascii_lowercase()
-                                .windows(nd.len())
-                                .any(|w| w == nd.as_slice())
+                        raw.to_ascii_lowercase()
+                            .windows(nd.len())
+                            .any(|w| w == nd.as_slice())
                     } else {
                         memchr::memmem::find(&raw, nd).is_some()
                     }
@@ -618,14 +635,12 @@ fn grep_one_file(
                     while end > 0 && (raw[end - 1] == b'\n' || raw[end - 1] == b'\r') {
                         end -= 1;
                     }
-                    let s = String::from_utf8_lossy(&raw[..end]);
-                    let t: String = s.chars().take(1000).collect();
-                    st.rows.push((path_s.clone(), lineno, t));
-                    if st.max > 0 && st.rows.len() >= st.max {
-                        st.stop = true;
-                        break;
+                    let mut t = text_of(&raw[..end], false);
+                    if trunc && !t.ends_with("...[truncated]") {
+                        t.push_str("...[truncated]");
                     }
-                    if st.files_only {
+                    record_row(st, &path_s, lineno, t);
+                    if st.files_only || st.stop {
                         break;
                     }
                 }
@@ -745,14 +760,19 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
         build_regex_prefilter(&pattern, ignore_case)
     };
 
+    let out = &mut *cx.out;
+    let err = &mut *cx.err;
     let mut st = GrepState {
-        rows: Vec::new(),
+        out,
+        seen: HashSet::new(),
+        count: 0,
         files_only,
         max,
         binary,
         maxb,
         skip_bin: 0,
         skip_large: 0,
+        long_lines: 0,
         stop: false,
         fatal: None,
     };
@@ -761,6 +781,7 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut scratch = vec![0u8; 8192];
 
     'outer: for root in &paths {
+        reject_device_path("grep", root)?;
         if crate::mcp::cancel_requested() {
             st.stop = true;
             break 'outer;
@@ -782,11 +803,10 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
         } else {
             // Python's walk() starts from os.path.abspath(root): dir roots print absolute paths
             let abs_root = py_abspath(root);
-            let files: Vec<PathBuf> = walk_files(&abs_root);
-            for fp in &files {
-                if crate::mcp::cancel_requested() {
+            let stop = walk_files_visit(&abs_root, |fp| {
+                if st.stop || crate::mcp::cancel_requested() {
                     st.stop = true;
-                    break 'outer;
+                    return false;
                 }
                 grep_one_file(
                     fp,
@@ -797,9 +817,10 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
                     &mut scratch,
                     &mut st,
                 );
-                if st.stop {
-                    break 'outer;
-                }
+                !st.stop
+            });
+            if !stop || st.stop {
+                break 'outer;
             }
         }
     }
@@ -808,29 +829,14 @@ pub fn cmd_grep(a: &Args, cx: &mut Ctx) -> CmdResult {
         return Err(msg);
     }
 
-    if st.skip_bin > 0 || st.skip_large > 0 {
+    if st.skip_bin > 0 || st.skip_large > 0 || st.long_lines > 0 {
         let _ = writeln!(
-            cx.err,
-            "[grep: skipped {} binary, {} oversized (>max_file_size) file(s); use --binary / --max-file-size 0 to include]",
-            st.skip_bin, st.skip_large
+            err,
+            "[grep: skipped {} binary, {} oversized (>max_file_size) file(s); {} over-long line(s) capped at {} bytes]",
+            st.skip_bin, st.skip_large, st.long_lines, LINE_LIMIT
         );
     }
-
-    let out = &mut *cx.out;
-    if files_only {
-        let mut seen: Vec<&str> = Vec::new();
-        for (p, _, _) in &st.rows {
-            if !seen.contains(&p.as_str()) {
-                seen.push(p.as_str());
-                let _ = writeln!(out, "{}", p);
-            }
-        }
-    } else {
-        for (p, line, text) in &st.rows {
-            let _ = writeln!(out, "{}:{}:{}", p, line, text);
-        }
-    }
-    if st.rows.is_empty() {
+    if st.count == 0 {
         Ok(3)
     } else {
         Ok(0)

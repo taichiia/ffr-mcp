@@ -221,6 +221,175 @@ def _strip_ff(data):
     return d
 
 
+def _ff_extra(data):
+    ms = data.get("mcp_servers")
+    ff = ms.get("ff") if isinstance(ms, dict) else None
+    if not isinstance(ff, dict):
+        return {}
+    out = deepcopy(ff)
+    out.pop("command", None)
+    out.pop("args", None)
+    return out
+
+
+def _skip_toml_value(body, i):
+    """Return index just after the newline ending the value starting at i."""
+    n = len(body)
+    mode = "normal"
+    depth = 0
+    while i < n:
+        ch = body[i]
+        if mode == "normal":
+            if ch == "\r":
+                i += 1
+                continue
+            if ch == "\n":
+                if depth == 0:
+                    return i + 1
+                i += 1
+                continue
+            if ch == "#":
+                j = body.find("\n", i)
+                if j < 0:
+                    return n
+                i = j
+                continue
+            if body.startswith('"' * 3, i):
+                mode = "ml_basic"
+                i += 3
+                continue
+            if body.startswith("'" * 3, i):
+                mode = "ml_lit"
+                i += 3
+                continue
+            if ch == '"':
+                mode = "basic"
+                i += 1
+                continue
+            if ch == "'":
+                mode = "lit"
+                i += 1
+                continue
+            if ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+            i += 1
+        elif mode == "basic":
+            if ch == "\\":
+                i += 2
+                continue
+            if ch in ('"', "\n"):
+                mode = "normal"
+            i += 1
+        elif mode == "lit":
+            if ch in ("'", "\n"):
+                mode = "normal"
+            i += 1
+        elif mode == "ml_basic":
+            if ch == "\\":
+                i += 2
+                continue
+            if body.startswith('"' * 3, i):
+                mode = "normal"
+                i += 3
+                continue
+            i += 1
+        else:  # ml_lit
+            if body.startswith("'" * 3, i):
+                mode = "normal"
+                i += 3
+                continue
+            i += 1
+    return n
+
+
+def _find_assignment(line):
+    """For a TOML line, return (raw_key, eq_index) for a top-level assignment."""
+    n = len(line)
+    i = 0
+    while i < n and line[i] in " \t":
+        i += 1
+    if i >= n or line[i] in "#\r\n":
+        return None
+    start = i
+    quote = None
+    while i < n:
+        ch = line[i]
+        if quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#":
+            return None
+        if ch == "=":
+            return line[start:i].strip(), i
+        i += 1
+    return None
+
+
+def _filter_ff_body(body, drop=("command", "args")):
+    """Keep every top-level table entry except the dropped keys (raw text)."""
+    drop_keys = {(k,) for k in drop}
+    out = []
+    i = 0
+    n = len(body)
+    while i < n:
+        j = i
+        while j < n and body[j] in " \t":
+            j += 1
+        if j >= n:
+            out.append(body[i:])
+            break
+        if body[j] in "\r\n":
+            k = j + 1
+            if body[j] == "\r" and k < n and body[k] == "\n":
+                k += 1
+            out.append(body[i:k])
+            i = k
+            continue
+        if body[j] == "#":
+            k = body.find("\n", j)
+            if k < 0:
+                out.append(body[i:])
+                break
+            out.append(body[i:k + 1])
+            i = k + 1
+            continue
+        line_end = body.find("\n", j)
+        if line_end < 0:
+            line_end = n
+        line = body[j:line_end]
+        found = _find_assignment(line)
+        if found is None:
+            k = line_end + (1 if line_end < n else 0)
+            out.append(body[i:k])
+            i = k
+            continue
+        raw_key, eq = found
+        key = _parse_key_path(raw_key)
+        end = _skip_toml_value(body, j + eq + 1)
+        if key is not None and key in drop_keys:
+            i = end
+            continue
+        out.append(body[i:end])
+        i = end
+    return "".join(out)
+
+
 def cmd_codex(cfg_path, exe):
     content = b""
     if os.path.exists(cfg_path):
@@ -253,8 +422,17 @@ def cmd_codex(cfg_path, exe):
         start = matches[0][0]
         next_starts = [h[0] for h in headers if h[0] > start]
         end = min(next_starts) if next_starts else len(text)
+        hdr_nl = text.find("\n", start)
+        body_start = (hdr_nl + 1) if 0 <= hdr_nl < end else end
+        old_body = text[body_start:end]
+        kept_body = _filter_ff_body(old_body)
+        block = eol.join([
+            "[mcp_servers.ff]",
+            'command = "%s"' % esc,
+            'args = ["mcp"]',
+        ]) + eol + kept_body
         tail = text[end:]
-        sep = eol if tail else ""
+        sep = eol if tail and not block.endswith(("\n\n", "\r\n\r\n")) else ""
         new_text = text[:start] + block + sep + tail
         action = "updated"
     elif not text.strip():
@@ -274,6 +452,8 @@ def cmd_codex(cfg_path, exe):
         fail("verification failed: reparsed [mcp_servers.ff] does not match the expected command/args")
     if _strip_ff(old_data) != _strip_ff(new_data):
         fail("verification failed: editing [mcp_servers.ff] would change unrelated config; refusing to write")
+    if _ff_extra(old_data) != _ff_extra(new_data):
+        fail("verification failed: editing [mcp_servers.ff] would drop or change extra keys; refusing to write")
     d = os.path.dirname(os.path.abspath(cfg_path)) or "."
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".codex-", suffix=".tmp", dir=d)

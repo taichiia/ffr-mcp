@@ -596,6 +596,11 @@ fn conv_query(d: &Value) -> Result<Args, String> {
     a.put_str("db", &req_str(&d, "db")?);
     a.put_str("sql", &req_str(&d, "sql")?);
     a.put("limit", Val::Int(get_int(&d, "limit", 1000)?));
+    if let Some(v) = d.get("timeout") {
+        if !v.is_null() {
+            a.put("timeout", Val::Float(jfloat(v)?));
+        }
+    }
     Ok(a)
 }
 

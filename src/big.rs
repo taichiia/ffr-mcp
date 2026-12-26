@@ -46,7 +46,7 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
     let budget = crate::util::budget_arg(a)?;
     let use_state = budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
     let sp: Option<String> = if use_state {
-        Some(resolve_state(a, "big", &root))
+        Some(resolve_state(a, "big", &root)?)
     } else {
         None
     };
@@ -109,6 +109,9 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
     let t0 = Instant::now();
     let mut q = DirQueue::new(&root, pending, budget);
     while let Some(d) = q.next() {
+        if crate::mcp::cancel_requested() {
+            return Ok(1);
+        }
         let rd = match fs::read_dir(&d) {
             Ok(r) => r,
             Err(_) => {
@@ -116,7 +119,10 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
                 continue;
             }
         };
-        for ent in rd {
+        for (ent_idx, ent) in rd.enumerate() {
+            if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+                return Ok(1);
+            }
             let e = match ent {
                 Ok(e) => e,
                 Err(_) => continue,

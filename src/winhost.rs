@@ -96,6 +96,10 @@ pub mod imp {
     // ======================================================================= //
     // eventlog (wevtapi)
     // ======================================================================= //
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
     #[link(name = "wevtapi")]
     extern "system" {
         fn EvtQuery(session: HANDLE, path: *const u16, query: *const u16, flags: u32) -> HANDLE;
@@ -184,18 +188,46 @@ pub mod imp {
             let e = std::io::Error::last_os_error();
             return Err(format!("ff eventlog: EvtQuery failed: {}", e));
         }
-        let max = a.int_or("max", 50).max(1) as usize;
+        const MAX_EVENT_MAX: i64 = 10_000;
+        const ERR_TIMEOUT: u32 = 1460;
+        let max_raw = a.int_or("max", 50);
+        if !(1..=MAX_EVENT_MAX).contains(&max_raw) {
+            unsafe { EvtClose(hq) };
+            return Err(format!(
+                "ff eventlog: --max must be between 1 and {} (got {})",
+                MAX_EVENT_MAX, max_raw
+            ));
+        }
+        let max = max_raw as usize;
         let json = a.flag("json");
         let mut rows: Vec<Value> = Vec::new();
         let mut events: Vec<HANDLE> = vec![std::ptr::null_mut(); 32];
         let mut count_total = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
+            if crate::mcp::cancel_requested() || std::time::Instant::now() >= deadline {
+                break;
+            }
             let mut returned: u32 = 0;
             let ok = unsafe { EvtNext(hq, 32, events.as_mut_ptr(), 200, 0, &mut returned) };
             if ok == 0 || returned == 0 {
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    // Timeout is not end-of-query: poll again (keeps cancellation
+                    // latency at ~200 ms without losing events on slow logs).
+                    if err == ERR_TIMEOUT {
+                        continue;
+                    }
+                }
                 break;
             }
+            let mut cancelled = false;
             for &ev in events.iter().take(returned as usize) {
+                if crate::mcp::cancel_requested() {
+                    unsafe { EvtClose(ev) };
+                    cancelled = true;
+                    continue;
+                }
                 if count_total < max {
                     let mut used: u32 = 0;
                     let mut props: u32 = 0;
@@ -247,7 +279,7 @@ pub mod imp {
                 unsafe { EvtClose(ev) };
                 count_total += 1;
             }
-            if count_total >= max {
+            if cancelled || count_total >= max {
                 break;
             }
         }
@@ -1310,6 +1342,7 @@ pub mod imp {
             ut: *mut [u32; 2],
         ) -> i32;
         fn GetApplicationUserModelId(h: HANDLE, len: *mut u32, buf: *mut u16) -> i32;
+        fn IsProcessCritical(h: HANDLE, critical: *mut i32) -> i32;
     }
     #[link(name = "ntdll")]
     extern "system" {
@@ -1336,6 +1369,34 @@ pub mod imp {
         sz_exe_file: [u16; 260],
     }
 
+    fn proc_name_and_ctime(pid: u32, fallback: &str) -> (String, u64) {
+        unsafe {
+            let h = OpenProcess(0x1000 /*QUERY_LIMITED_INFORMATION*/, 0, pid);
+            if h.is_null() {
+                return (fallback.to_string(), 0);
+            }
+            let mut buf = vec![0u16; 1024];
+            let mut sz = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut sz);
+            let ctime = proc_ctime_handle(h);
+            CloseHandle(h);
+            let name = if ok != 0 {
+                let full = String::from_utf16_lossy(&buf[..sz as usize]);
+                full.rsplit('\\').next().unwrap_or("").to_string()
+            } else {
+                fallback.to_string()
+            };
+            (
+                if name.is_empty() {
+                    fallback.to_string()
+                } else {
+                    name
+                },
+                ctime,
+            )
+        }
+    }
+
     fn list_procs() -> Vec<(u32, u32, String, u64)> {
         let mut out: Vec<(u32, u32, String, u64)> = Vec::new();
         unsafe {
@@ -1347,12 +1408,11 @@ pub mod imp {
             e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
             if Process32FirstW(snap, &mut e) != 0 {
                 loop {
-                    out.push((
-                        e.th32_process_id,
-                        e.th32_parent_process_id,
-                        from_wide(&e.sz_exe_file),
-                        proc_ctime(e.th32_process_id),
-                    ));
+                    let fb = from_wide(&e.sz_exe_file);
+                    // Name and creation time come from the same process handle,
+                    // so a PID reused mid-snapshot cannot mix two processes.
+                    let (name, ctime) = proc_name_and_ctime(e.th32_process_id, &fb);
+                    out.push((e.th32_process_id, e.th32_parent_process_id, name, ctime));
                     if Process32NextW(snap, &mut e) == 0 {
                         break;
                     }
@@ -1502,13 +1562,13 @@ pub mod imp {
     // NOTE: WMI Win32_Process.Create and schtasks+EncodedCommand were tried first, but
     // Kaspersky PDM blocked WMI here (PDM:Exploit.Win32.Generic) and killed ffr for
     // schtasks+encoded-powershell (PDM:Trojan.Win32.Generic) — do NOT add those back.
-    fn schedule_relaunch(exe: &str, cmdline: &str, wait_s: f64, aumid: &str) -> Result<(), String> {
-        spawn_relaunch_helper(exe, cmdline, wait_s, aumid)
+    fn schedule_relaunch(exe: &str, args: &str, wait_s: f64, aumid: &str) -> Result<(), String> {
+        spawn_relaunch_helper(exe, args, wait_s, aumid)
     }
 
     fn spawn_relaunch_helper(
         exe: &str,
-        cmdline: &str,
+        args: &str,
         wait_s: f64,
         aumid: &str,
     ) -> Result<(), String> {
@@ -1518,17 +1578,13 @@ pub mod imp {
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let full = if cmdline.is_empty() {
-            format!("\"{}\"", exe)
-        } else {
-            cmdline.to_string()
-        };
         let cur = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
         std::process::Command::new(&cur)
             .arg("__relaunch")
             .arg(ms.to_string())
             .arg(&cwd)
-            .arg(&full)
+            .arg(exe)
+            .arg(args)
             .arg(aumid)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1583,13 +1639,14 @@ pub mod imp {
         ) -> i32;
     }
 
-    // hidden subcommand: __relaunch <sleep_ms> <cwd> <full command line> [aumid]
+    // hidden subcommand: __relaunch <sleep_ms> <cwd> <absolute exe> <args> [aumid]
     pub fn relaunch_helper(args: &[String]) -> i32 {
         let ms: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(1500);
         let cwd = args.get(1).map(|s| s.as_str()).unwrap_or("");
-        let cmdline = args.get(2).map(|s| s.as_str()).unwrap_or("");
-        let aumid = args.get(3).map(|s| s.as_str()).unwrap_or("");
-        if cmdline.is_empty() {
+        let exe = args.get(2).map(|s| s.as_str()).unwrap_or("");
+        let cmd_args = args.get(3).map(|s| s.as_str()).unwrap_or("");
+        let aumid = args.get(4).map(|s| s.as_str()).unwrap_or("");
+        if exe.is_empty() {
             return 2;
         }
         std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -1621,8 +1678,21 @@ pub mod imp {
                     return 0;
                 }
             }
-            // direct start (non-packaged exe), or activation failed
-            let mut cmd: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+            // direct start (non-packaged exe), or activation failed.
+            // Pass the absolute executable as lpApplicationName so CreateProcess
+            // never resolves a bare image name against the current directory.
+            let quid = if exe.contains(char::is_whitespace) {
+                format!("\"{}\"", exe)
+            } else {
+                exe.to_string()
+            };
+            let full = if cmd_args.is_empty() {
+                quid
+            } else {
+                format!("{} {}", quid, cmd_args)
+            };
+            let mut cmd: Vec<u16> = full.encode_utf16().chain(std::iter::once(0)).collect();
+            let wexe: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
             let cw: Vec<u16> = if cwd.is_empty() {
                 Vec::new()
             } else {
@@ -1632,7 +1702,7 @@ pub mod imp {
             si.cb = std::mem::size_of::<StartupInfoW>() as u32;
             let mut pi: ProcessInformation = std::mem::zeroed();
             let ok = CreateProcessW(
-                std::ptr::null(),
+                wexe.as_ptr(),
                 cmd.as_mut_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -1706,17 +1776,33 @@ pub mod imp {
             }
         }
         let crit = [
+            "[system process]",
+            "system idle process",
             "system",
+            "secure system",
             "registry",
             "memory compression",
-            "idle",
+            "memcompression",
             "csrss.exe",
+            "csrss",
             "wininit.exe",
+            "wininit",
             "services.exe",
+            "services",
             "lsass.exe",
+            "lsass",
+            "lsaiso.exe",
+            "lsaiso",
             "smss.exe",
+            "smss",
             "winlogon.exe",
+            "winlogon",
             "svchost.exe",
+            "svchost",
+            "fontdrvhost.exe",
+            "fontdrvhost",
+            "dwm.exe",
+            "dwm",
             "ffr.exe",
         ];
         for t in &targets {
@@ -1755,7 +1841,9 @@ pub mod imp {
                         t.0,
                     )
                 };
-                let same = !h.is_null() && (t.3 == 0 || proc_ctime_handle(h) == t.3);
+                // Require a known creation time and verify it on the same handle;
+                // never skip the check when GetProcessTimes failed (returns 0).
+                let same = !h.is_null() && t.3 != 0 && proc_ctime_handle(h) == t.3;
                 if !h.is_null() && !same {
                     unsafe { CloseHandle(h) };
                 }
@@ -1767,39 +1855,77 @@ pub mod imp {
                 )
             })
             .collect();
-        // main instance = target whose parent is not itself a target; earliest created wins
+        // Ask Windows whether any verified target is critical (covers omissions
+        // in the name list) before scheduling a relaunch or terminating anything.
+        for (pid, name, h, same) in &held {
+            if *same && !h.0.is_null() {
+                let mut iscrit: i32 = 0;
+                let ok = unsafe { IsProcessCritical(h.0, &mut iscrit) };
+                if ok != 0 && iscrit != 0 {
+                    return Err(format!(
+                        "ff restart: refusing to kill critical process '{}' (pid {})",
+                        name, pid
+                    ));
+                }
+            }
+        }
+        let held_same: std::collections::HashSet<u32> =
+            held.iter().filter(|x| x.3).map(|x| x.0).collect();
+        // main instance = target whose parent is not itself a target; earliest created wins.
+        // Only verified (held-handle) targets are eligible to be relaunched.
         let tset: std::collections::HashSet<u32> = targets.iter().map(|t| t.0).collect();
-        let mut roots: Vec<&(u32, u32, String, u64)> =
-            targets.iter().filter(|t| !tset.contains(&t.1)).collect();
+        let mut roots: Vec<&(u32, u32, String, u64)> = targets
+            .iter()
+            .filter(|t| !tset.contains(&t.1) && held_same.contains(&t.0))
+            .collect();
         if roots.is_empty() {
-            roots = targets.iter().collect();
+            roots = targets
+                .iter()
+                .filter(|t| held_same.contains(&t.0))
+                .collect();
         }
         roots.sort_by_key(|t| t.3);
-        let root_pid = roots[0].0;
-        let root_exe = proc_full_path(root_pid);
-        let cmdline = proc_cmdline(root_pid).unwrap_or_default();
-        let (cl_exe, args) = if cmdline.is_empty() {
-            (String::new(), String::new())
-        } else {
-            cmdline_rest(&cmdline)
-        };
-        let relaunch_exe = if root_exe.is_empty() {
-            cl_exe
-        } else {
-            root_exe
-        };
-        let aumid = if relaunch && !relaunch_exe.is_empty() {
-            proc_aumid(root_pid)
-        } else {
-            String::new()
-        };
-
+        let mut relaunch_exe = String::new();
+        let mut args = String::new();
+        let mut aumid = String::new();
         let mut relaunch_err: Option<String> = None;
-        if relaunch {
+        if let Some(root) = roots.first() {
+            let root_pid = root.0;
+            let root_exe = proc_full_path(root_pid);
+            let cmdline = proc_cmdline(root_pid).unwrap_or_default();
+            let (cl_exe, cl_args) = if cmdline.is_empty() {
+                (String::new(), String::new())
+            } else {
+                cmdline_rest(&cmdline)
+            };
+            args = cl_args;
+            let is_abs = |p: &str| {
+                !p.is_empty()
+                    && (std::path::Path::new(p).is_absolute()
+                        || (p.len() >= 3
+                            && p.as_bytes()[1] == b':'
+                            && (p.as_bytes()[2] == b'\\' || p.as_bytes()[2] == b'/')))
+            };
+            relaunch_exe = if is_abs(&root_exe) {
+                root_exe
+            } else if is_abs(&cl_exe) {
+                cl_exe
+            } else {
+                String::new()
+            };
+            if relaunch && !relaunch_exe.is_empty() {
+                aumid = proc_aumid(root_pid);
+            }
+        } else if relaunch {
+            relaunch_err = Some("no verified target process available to relaunch".to_string());
+        }
+
+        if relaunch && relaunch_err.is_none() {
             if relaunch_exe.is_empty() {
-                relaunch_err = Some("could not determine the main process exe path".to_string());
+                relaunch_err =
+                    Some("could not determine the main process absolute exe path".to_string());
             } else if !dry {
-                if let Err(e) = schedule_relaunch(&relaunch_exe, &cmdline, wait, &aumid) {
+                if let Err(e) = schedule_relaunch(&relaunch_exe, &args, wait, &aumid) {
                     relaunch_err = Some(e);
                 }
             }

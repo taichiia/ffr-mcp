@@ -17,6 +17,7 @@ pub fn cmd_usn(a: &Args, cx: &mut Ctx) -> CmdResult {
 mod imp {
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
+    use std::time::{Duration, Instant};
 
     use serde_json::Value;
 
@@ -187,6 +188,10 @@ mod imp {
         out
     }
 
+    const MAX_USN_RECORDS: usize = 100_000;
+    const MAX_MFT_ENTRIES: usize = 500_000;
+    const USN_TIME_LIMIT: Duration = Duration::from_secs(30);
+
     pub fn cmd_usn(a: &Args, cx: &mut Ctx) -> CmdResult {
         let drive_raw = a.opt_str("drive").unwrap_or_else(|| "C".to_string());
         let trimmed = drive_raw.trim_end_matches([':', '\\', '/']);
@@ -196,6 +201,14 @@ mod imp {
         } else {
             drive
         };
+        // Parse --since before opening the volume handle so an invalid value
+        // cannot leak the handle on early return.
+        let since_epoch = match a.opt_str("since").filter(|s| !s.is_empty()) {
+            Some(s) => parse_since(&s)?,
+            None => now_f() - 24.0 * 3600.0,
+        };
+        let since_ft = ((since_epoch + 11644473600.0) * 10_000_000.0) as i64;
+        let t_start = Instant::now();
         let vol = format!("\\\\.\\{}:", drive);
 
         let wvol = wide(&vol);
@@ -250,17 +263,16 @@ mod imp {
         let first_usn = rd_u64(&jbuf, 8) as i64;
         let next_usn = rd_u64(&jbuf, 16) as i64;
 
-        let since_epoch = match a.opt_str("since").filter(|s| !s.is_empty()) {
-            Some(s) => parse_since(&s)?,
-            None => now_f() - 24.0 * 3600.0,
-        };
-        let since_ft = ((since_epoch + 11644473600.0) * 10_000_000.0) as i64;
-
         let mut buf = vec![0u8; 1 << 20];
         let mut records: Vec<UsnRec> = Vec::new();
         let mut start_usn = first_usn;
         let mut sanity = 0u32;
+        let mut capped = false;
         while start_usn < next_usn && sanity < 1_000_000 {
+            if crate::mcp::cancel_requested() || t_start.elapsed() >= USN_TIME_LIMIT {
+                capped = true;
+                break;
+            }
             sanity += 1;
             let mut inp = [0u8; 40];
             inp[0..8].copy_from_slice(&(start_usn as u64).to_le_bytes());
@@ -283,6 +295,11 @@ mod imp {
             };
             if ok == 0 {
                 let err = unsafe { w::GetLastError() };
+                if err == 38
+                /*ERROR_HANDLE_EOF*/
+                {
+                    break;
+                }
                 let _ = writeln!(cx.err, "ff usn: read journal failed (WinError {})", err);
                 break;
             }
@@ -293,21 +310,36 @@ mod imp {
             let nxt = rd_u64(&buf, 0);
             for rec in parse_usn_records(&buf, 8, nb.min(buf.len())) {
                 if rec.ts as i64 >= since_ft {
+                    if records.len() >= MAX_USN_RECORDS {
+                        capped = true;
+                        break;
+                    }
                     records.push(rec);
                 }
             }
-            if (nxt as i64) <= start_usn {
+            if capped || (nxt as i64) <= start_usn {
                 break;
             }
             start_usn = nxt as i64;
         }
+        if start_usn < next_usn && sanity >= 1_000_000 {
+            capped = true;
+        }
 
         let mut mapping: Option<HashMap<u64, (u64, String)>> = None;
+        let mut mft_capped = false;
         if !a.flag("no_paths") && !records.is_empty() {
             let mut m: HashMap<u64, (u64, String)> = HashMap::new();
             let mut start_ref: u64 = 0;
             let mut ok_all = true;
-            for _ in 0..1_000_000u32 {
+            loop {
+                if crate::mcp::cancel_requested()
+                    || t_start.elapsed() >= USN_TIME_LIMIT
+                    || m.len() >= MAX_MFT_ENTRIES
+                {
+                    mft_capped = true;
+                    break;
+                }
                 let mut inp = [0u8; 24];
                 inp[0..8].copy_from_slice(&start_ref.to_le_bytes());
                 inp[8..16].copy_from_slice(&0u64.to_le_bytes());
@@ -326,6 +358,11 @@ mod imp {
                 };
                 if ok == 0 {
                     let err = unsafe { w::GetLastError() };
+                    if err == 38
+                    /*ERROR_HANDLE_EOF*/
+                    {
+                        break;
+                    }
                     let _ = writeln!(
                         cx.err,
                         "ff usn: enum MFT failed (WinError {}); use --no-paths",
@@ -340,15 +377,25 @@ mod imp {
                 }
                 let nxt = rd_u64(&buf, 0);
                 for rec in parse_usn_records(&buf, 8, nb.min(buf.len())) {
+                    if m.len() >= MAX_MFT_ENTRIES {
+                        mft_capped = true;
+                        break;
+                    }
                     m.insert(rec.frn, (rec.par, rec.name));
                 }
-                if nxt == 0 || nxt == start_ref {
+                if mft_capped || nxt == 0 || nxt == start_ref {
                     break;
                 }
                 start_ref = nxt;
             }
-            if ok_all {
+            if ok_all && !mft_capped {
                 mapping = Some(m);
+            } else if mft_capped {
+                let _ = writeln!(
+                    cx.err,
+                    "[ff usn: path mapping capped at {} MFT entries; paths omitted (use --no-paths or a narrower time range)]",
+                    MAX_MFT_ENTRIES
+                );
             }
         }
         unsafe {
@@ -406,7 +453,7 @@ mod imp {
                 .cmp(y.get("time").and_then(|v| v.as_str()).unwrap_or(""))
         });
         let top = a.int_nz("top", 500);
-        let truncated = top > 0 && (records.len() as i64) > top;
+        let truncated = capped || mft_capped || (top > 0 && (records.len() as i64) > top);
         if top > 0 {
             let t = top as usize;
             if rows.len() > t {

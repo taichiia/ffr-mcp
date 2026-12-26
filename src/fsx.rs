@@ -102,15 +102,21 @@ pub fn cmd_write(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mkdirs = a.flag("mkdirs");
 
     // patch mode: --old OLD --new NEW [--all]
-    if a.opt_str("old").is_some() {
-        let old = a.str("old");
-        let new = a.str("new");
+    if let Some(old_raw) = a.opt_str("old") {
+        let new = a.opt_str("new").ok_or_else(|| {
+            "ff write: patch mode requires --new (use --new \"\" to delete matched text explicitly)"
+                .to_string()
+        })?;
+        if old_raw.is_empty() {
+            return Err("ff write: --old must not be empty".to_string());
+        }
+        let old = old_raw;
         let all = a.flag("all");
         let data = fs::read(&path)
             .map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &path_s)))?;
         let (out, count) = replace_bytes(&data, old.as_bytes(), new.as_bytes(), all);
         if !dry && count > 0 {
-            fs::write(&path, &out)
+            crate::util::atomic_write(&path, &out)
                 .map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &path_s)))?;
         }
         let v = obj(vec![
@@ -171,7 +177,7 @@ pub fn cmd_write(a: &Args, cx: &mut Ctx) -> CmdResult {
                 .open(&path)
                 .and_then(|mut f| f.write_all(&content))
         } else {
-            fs::write(&path, &content)
+            crate::util::atomic_write(&path, &content)
         };
         r.map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &path_s)))?;
     }
@@ -393,9 +399,59 @@ fn trash_delete(paths: &[String]) -> Result<(), String> {
         h_name_mappings: *mut c_void,
         lpsz_progress_title: *const u16,
     }
+    #[repr(C)]
+    struct ShQueryRbInfo {
+        cb_size: u32,
+        size: i64,
+        num_items: i64,
+    }
     #[link(name = "shell32")]
     extern "system" {
         fn SHFileOperationW(p: *mut ShFileOpStructW) -> i32;
+        fn SHQueryRecycleBinW(root: *const u16, info: *mut ShQueryRbInfo) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumePathNameW(file: *const u16, vol: *mut u16, cch: u32) -> i32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    // --trash must never silently turn into a permanent delete. Recycle Bin
+    // only reliably exists on local fixed drives; reject network/removable and
+    // volumes where SHQueryRecycleBinW reports the bin is unavailable.
+    for p in paths {
+        use std::os::windows::ffi::OsStrExt;
+        let abs = abspath_str(p);
+        let wp: Vec<u16> = std::ffi::OsStr::new(&abs)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut vol = vec![0u16; 1024];
+        let okv = unsafe { GetVolumePathNameW(wp.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) };
+        if okv == 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(format!("ff rm: cannot resolve volume for '{}': {}", p, e));
+        }
+        let dt = unsafe { GetDriveTypeW(vol.as_ptr()) };
+        if dt != 3
+        /*DRIVE_FIXED*/
+        {
+            return Err(format!(
+                "ff rm: --trash requires a local fixed drive with a Recycle Bin; '{}' is not on one (refusing permanent delete)",
+                p
+            ));
+        }
+        let mut info = ShQueryRbInfo {
+            cb_size: std::mem::size_of::<ShQueryRbInfo>() as u32,
+            size: 0,
+            num_items: 0,
+        };
+        let hr = unsafe { SHQueryRecycleBinW(vol.as_ptr(), &mut info) };
+        if hr < 0 {
+            return Err(format!(
+                "ff rm: Recycle Bin unavailable for '{}' (HRESULT 0x{:08x}); refusing --trash",
+                p, hr as u32
+            ));
+        }
     }
     let mut wide: Vec<u16> = Vec::new();
     for p in paths {

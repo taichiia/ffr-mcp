@@ -16,7 +16,10 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    sys.exit("tests/test_ffr.py requires Python 3.11+ (tomllib)")
 
 EXE = sys.argv[1] if len(sys.argv) > 1 else "ffr.exe"
 TMP = tempfile.mkdtemp(prefix="ff-test-")
@@ -258,6 +261,8 @@ def main():
     rc, out, _ = run_cli(["query", db, "SELECT path FROM entries ORDER BY path"])
     paths = out.decode("utf-8", "replace")
     check("index exclude string is a glob", (not is_err) and ("subdir" not in paths) and ("keepdir" in paths), (text[:80], paths[:200]))
+    rc, out, err = run_cli(["find", d, "--name", "[kK]*"])
+    check("find name char-class glob works", rc == 0 and b"keepdir" in out and b"subdir" not in out, (rc, out[:160], err[:80]))
 
     # ---------- numeric validation: no crash ----------
     rc, out, err = run_cli(["watch", TMP, "--seconds", "1e308"])
@@ -271,6 +276,24 @@ def main():
     rc, out, err = run_cli(["du", TMP, "--budget", "0.001", "--json", "--state", os.path.join(TMP, "du.state")])
     check("du --budget tiny still works", rc == 0 and out.startswith(b"{"), (rc, err[:120]))
 
+    # ---------- checkpoint --state cannot overwrite/delete arbitrary files ----------
+    victim = os.path.join(TMP, "state-victim.txt")
+    open(victim, "w").write("KEEP")
+    rc, out, err = run_cli(["find", TMP, "--state", victim])
+    check("find --state refuses non-state file", rc != 0 and b"refusing" in err and open(victim).read() == "KEEP" and os.path.exists(victim), (rc, err[:160]))
+    rc, out, err = run_cli(["du", TMP, "--state", victim])
+    check("du --state refuses non-state file", rc != 0 and open(victim).read() == "KEEP", (rc, err[:120]))
+    pdir = os.path.join(TMP, "pausedir")
+    for i in range(250):
+        os.makedirs(os.path.join(pdir, "d%03d" % i), exist_ok=True)
+    pstate = os.path.join(TMP, "pause.state")
+    rc, out, err = run_cli(["du", pdir, "--budget", "0.00001", "--state", pstate, "--json"])
+    paused_ok = rc == 0 and os.path.exists(pstate) and b'"status": "paused"' in out
+    raw_state = open(pstate, encoding="utf-8").read() if os.path.exists(pstate) else ""
+    check("state file tagged as ff state", paused_ok and '"ff_state"' in raw_state, (rc, os.path.exists(pstate), raw_state[:160], err[:120]))
+    rc2, out2, err2 = run_cli(["du", pdir, "--state", pstate, "--json"])
+    check("paused state resumes and clears", rc2 == 0 and b'"status": "complete"' in out2 and not os.path.exists(pstate), (rc2, os.path.exists(pstate), err2[:120]))
+
     # ---------- write patch: binary safe ----------
     f = os.path.join(TMP, "bin.dat")
     open(f, "wb").write(bytes([0xFF, 0xFE, 0x41, 0x20, 0x42]))
@@ -283,6 +306,27 @@ def main():
     check("write patch text first-only", rc == 0 and open(ft).read() == "hello ff world", open(ft).read())
     rc, out, err = run_cli(["write", ft, "--old", "ff", "--new", "WW", "--all"])
     check("write patch --all", rc == 0 and open(ft).read() == "hello WW world", open(ft).read())
+    before = open(ft).read()
+    rc, out, err = run_cli(["write", ft, "--old", "WW"])
+    check("write patch missing --new is an error (no silent delete)", rc != 0 and b"requires --new" in err and open(ft).read() == before, (rc, err[:140], open(ft).read()))
+    check("atomic write leaves no temp files", not any(".fftmp" in n for n in os.listdir(TMP)), [n for n in os.listdir(TMP) if ".fftmp" in n])
+
+    # ---------- read long-line bound / negative selector / device paths ----------
+    huge_line = os.path.join(TMP, "huge-line.txt")
+    with open(huge_line, "wb") as f:
+        f.write(b"a" * (5 * 1024 * 1024) + b"\nsecond\n")
+    rc, out, err = run_cli(["read", huge_line, "--head", "1"], timeout=20)
+    check("read bounds an over-long line", rc == 0 and b"line truncated" in out and len(out) <= 4 * 1024 * 1024 + 200, (rc, len(out), err[:100]))
+    rc, out, err = run_cli(["read", huge_line, "--tail", "1"], timeout=20)
+    check("read --tail large file is bounded and exact", rc == 0 and out == b"second\n", (rc, len(out), out[-40:]))
+    rc, out, err = run_cli(["read", ft, "--head", "-1"])
+    check("read rejects negative counts", rc != 0 and b"must be >= 0" in err, (rc, err[:120]))
+    for tool, args in [("read", ["read", r"\\.\pipe\ffr-nope"]),
+                       ("ls", ["ls", r"\\.\pipe\ffr-nope"]),
+                       ("grep", ["grep", "x", r"\\.\pipe\ffr-nope"])]:
+        t0 = time.time()
+        rc, out, err = run_cli(args, timeout=8)
+        check("device/pipe path rejected by " + tool, rc == 1 and b"device/pipe path" in err and time.time() - t0 < 3, (rc, err[:120]))
 
     # ---------- mv: no silent overwrite; --force ----------
     s = os.path.join(TMP, "src.txt")
@@ -342,6 +386,36 @@ def main():
     check("job logs --tail 2", rc == 0 and out == b"L2\nL3\n", out[:80])
     rc, out, err = run_cli(["job", "logs", jid3])
     check("job logs full stream", rc == 0 and out.replace(b"\r\n", b"\n") == b"L1\nL2\nL3\n", out[:80])
+
+    # ---------- job stop kills descendants too (not just the direct child) ----------
+    def _job_proc_running(img):
+        tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + img, "/NH"], capture_output=True, text=True).stdout
+        return img.lower() in tl.lower()
+    child_exe = os.path.join(TMP, "ffrjobchild.exe")
+    shutil.copyfile(r"C:\Windows\System32\ping.exe", child_exe)
+    child_pidf = os.path.join(TMP, "jobchild.pid")
+    if os.path.exists(child_pidf):
+        os.remove(child_pidf)
+    parent_py = os.path.join(TMP, "job_parent.py")
+    open(parent_py, "w", encoding="utf-8").write(
+        "import subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.argv[1], '-n', '40', '127.0.0.1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "open(sys.argv[2], 'w').write(str(p.pid))\n"
+        "time.sleep(60)\n")
+    rc, out, err = run_cli_file(["job", "start", "--", sys.executable, parent_py, child_exe, child_pidf])
+    jid4 = out.decode("utf-8", "replace").split()[1] if rc == 0 and out.split() else ""
+    for _ in range(30):
+        if os.path.exists(child_pidf):
+            break
+        time.sleep(0.1)
+    time.sleep(0.3)
+    child_was = _job_proc_running("ffrjobchild.exe")
+    rc, out, err = run_cli(["job", "stop", jid4])
+    time.sleep(0.5)
+    child_left = _job_proc_running("ffrjobchild.exe")
+    if child_left:
+        subprocess.run(["taskkill", "/IM", "ffrjobchild.exe", "/F"], capture_output=True)
+    check("job stop kills descendant tree", child_was and not child_left and b"killed" in out, (child_was, child_left, out[:80], err[:80]))
 
     # ---------- MCP hardening: request/result caps, async call, cancel ----------
     m = Mcp()
@@ -418,14 +492,26 @@ def main():
     check("mcp watch runs async (ping answered while watching)", responsive, round(ping_el, 2))
     check("mcp cancel suppresses watch result, server alive", quiet and alive_w, wresp)
 
+    cancel_exe = os.path.join(TMP, "ffrcancel.exe")
+    shutil.copyfile(r"C:\Windows\System32\ping.exe", cancel_exe)
+    def _cancel_running(img):
+        tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + img, "/NH"], capture_output=True, text=True).stdout
+        return img.lower() in tl.lower()
     m.rid += 1
     rid2 = m.rid
-    m.send({"jsonrpc": "2.0", "id": rid2, "method": "tools/call", "params": {"name": "run", "arguments": {"cmd": "ping -n 30 127.0.0.1", "shell": "cmd"}}})
-    time.sleep(0.3)
+    m.send({"jsonrpc": "2.0", "id": rid2, "method": "tools/call", "params": {"name": "run", "arguments": {"cmd": [cancel_exe, "-n", "30", "127.0.0.1"], "shell": "none"}}})
+    time.sleep(0.5)
+    run_before = _cancel_running("ffrcancel.exe")
     m.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid2}})
     quiet2, rresp = m.await_no_id(rid2, 2.0)
     alive_r = m.req("ping", timeout=3) is not None
-    check("mcp cancel kills running run and suppresses result", quiet2 and alive_r, rresp)
+    time.sleep(0.2)
+    run_after = _cancel_running("ffrcancel.exe")
+    if run_after:
+        subprocess.run(["taskkill", "/IM", "ffrcancel.exe", "/F"], capture_output=True)
+    check("mcp cancel kills running run child and suppresses result",
+          run_before and quiet2 and (not run_after) and alive_r,
+          (run_before, quiet2, run_after, alive_r, rresp))
 
     import http.server
     class _H(http.server.BaseHTTPRequestHandler):
@@ -462,11 +548,78 @@ def main():
     check("fetch rejects option-looking url", is_err, text[:120])
     m.close()
 
+    # ---------- fetch ignores user curlrc (-q) ----------
+    curl_home = os.path.join(TMP, "curlhome")
+    os.makedirs(curl_home, exist_ok=True)
+    for nm in (".curlrc", "_curlrc"):
+        open(os.path.join(curl_home, nm), "w", encoding="utf-8").write('header = "X-Curlrc-Leak: yes"\n')
+    seen_hdr = {}
+    class _HC(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_hdr.update(dict(self.headers))
+            body = b"CURLRC-OK"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a):
+            pass
+    csrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HC)
+    threading.Thread(target=csrv.serve_forever, daemon=True).start()
+    try:
+        cenv = dict(os.environ)
+        cenv.update({"USERPROFILE": curl_home, "HOME": curl_home, "CURL_HOME": curl_home})
+        cp = subprocess.run([EXE, "fetch", "http://127.0.0.1:%d/" % csrv.server_address[1]],
+                            capture_output=True, timeout=20, env=cenv)
+        check("fetch ignores user curlrc",
+              cp.returncode == 0 and b"CURLRC-OK" in cp.stdout and "X-Curlrc-Leak" not in seen_hdr,
+              (cp.returncode, cp.stdout[:80], seen_hdr.get("X-Curlrc-Leak")))
+    finally:
+        csrv.shutdown()
+        csrv.server_close()
+
     # ---------- run timeout kills the tree ----------
     t0 = time.time()
     rc, out, err = run_cli(["run", "--shell", "cmd", "--timeout", "0.6", "ping -n 20 127.0.0.1"], timeout=15)
     el = time.time() - t0
     check("run timeout kills tree fast", rc == 124 and el < 4.0, (rc, round(el, 2)))
+
+    # ---------- run max_bytes validation + elevated helper direct argv (no cmd.exe parse) ----------
+    rc, out, err = run_cli(["run", "--max-bytes", "0", "--", "cmd", "/c", "echo", "x"])
+    check("run --max-bytes 0 rejected", rc == 1 and b"max-bytes" in err, (rc, err[:120]))
+    rc, out, err = run_cli(["eventlog", "--max", "0"])
+    check("eventlog --max 0 rejected", rc == 1 and b"max" in err, (rc, err[:120]))
+    rc, out, err = run_cli(["eventlog", "--max", "1000000"])
+    check("eventlog --max huge rejected", rc == 1 and b"max" in err, (rc, err[:120]))
+    arb = os.path.join(TMP, "arbitrary.txt")
+    open(arb, "w").write("IMPORTANT")
+    rc, out, err = run_cli(["index", os.path.join(TMP, "idx"), "--db", arb])
+    check("index refuses overwriting a non-index file", rc != 0 and open(arb).read() == "IMPORTANT" and b"refusing" in err, (rc, err[:140]))
+
+    elev_payload = os.path.join(TMP, "elev_payload.py")
+    open(elev_payload, "w", encoding="utf-8").write(
+        "import os, sys\n"
+        "print(repr(sys.argv[1:]))\n"
+        "print(os.environ.get('FOO', ''))\n"
+        "print(os.getcwd())\n"
+        "sys.exit(7)\n")
+    elev_out = os.path.join(TMP, "elev_out.txt")
+    elev_err = os.path.join(TMP, "elev_err.txt")
+    elev_cfg = os.path.join(TMP, "elev_cfg.json")
+    open(elev_cfg, "w", encoding="utf-8").write(json.dumps({
+        "shell": "none",
+        "toks": [sys.executable, elev_payload, "a&b", "%PATH%", '"q"', "x y"],
+        "cwd": TMP,
+        "env": ["FOO=bar&baz"],
+        "stdin_path": None,
+        "stdout_path": elev_out,
+        "stderr_path": elev_err,
+    }))
+    rc, out, err = run_cli(["__elevrun", elev_cfg])
+    eo = open(elev_out, encoding="utf-8").read() if os.path.exists(elev_out) else ""
+    check("elevated helper passes argv/env/cwd directly (no cmd parsing)",
+          rc == 7 and "a&b" in eo and "%PATH%" in eo and "bar&baz" in eo and "x y" in eo and os.path.normcase(TMP) in os.path.normcase(eo),
+          (rc, eo[:220], err[:120]))
 
     # timeout also bounds descendants that inherit stdout/stderr after the direct child exits
     t0 = time.time()
@@ -505,6 +658,8 @@ def main():
     check("grep big binary regex finds cross-chunk match", rc == 0 and b":4191704:" in out, (rc, out[:120], err[:120]))
     rc, out, err = run_cli(["grep", "A{3000}", bb, "--binary", "--max-file-size", "0"], timeout=30)
     check("grep unlimited binary regex rejected", rc == 1 and b"max_file_size_mb=0" in err, (rc, err[:160]))
+    rc, out, err = run_cli(["grep", "a" * 3000, bb, "--binary", "-i"], timeout=60)
+    check("grep big binary literal ignore-case works", rc == 0 and b":4191704:" in out, (rc, out[:120], err[:120]))
     m = Mcp()
     m.init("2025-03-26")
     text, is_err = m.tool("grep", {"pattern": "A{3000}", "path": bb, "binary": True, "max_file_size_mb": 0}, timeout=10)
@@ -550,6 +705,57 @@ def main():
     except Exception:
         pass
     check("query SELECT still works", rc == 0 and nsel > 0, (rc, out[:120], err[:80]))
+    t0 = time.time()
+    rc, out, err = run_cli(["query", db, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c", "--timeout", "0.2"], timeout=10)
+    check("query timeout interrupts runaway SQL", rc == 1 and b"timed out" in err and time.time() - t0 < 4.0, (rc, round(time.time() - t0, 2), err[:140]))
+    rc, out, err = run_cli(["query", db, "SELECT randomblob(2000000) AS b"], timeout=20)
+    check("query caps large result values", rc == 1 and b"exceeds" in err, (rc, err[:140]))
+    rc, out, err = run_cli(["query", db, "SELECT 1", "--limit", "200000"])
+    check("query rejects excessive limit", rc == 1 and b"limit" in err, (rc, err[:140]))
+    rc, out, err = run_cli(["query", db, "SELECT path FROM entries", "--limit", "1", "--json"])
+    qtr = {}
+    try:
+        qtr = json.loads(out.decode("utf-8", "replace"))
+    except Exception:
+        pass
+    check("query truncation is reported", rc == 0 and qtr.get("truncated") is True and b"truncated" in err, (rc, qtr.get("truncated"), err[:120]))
+    # read-only WAL open must not create -wal/-shm sidecars
+    import sqlite3
+    wal_db = os.path.join(TMP, "wal-test.sqlite")
+    wc = sqlite3.connect(wal_db)
+    wc.execute("PRAGMA journal_mode=WAL")
+    wc.execute("CREATE TABLE t(x)")
+    wc.execute("INSERT INTO t VALUES (42)")
+    wc.commit()
+    wc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    wc.close()
+    for suf in ("-wal", "-shm"):
+        try:
+            os.remove(wal_db + suf)
+        except OSError:
+            pass
+    had = sorted(os.listdir(TMP))
+    rc, out, err = run_cli(["query", wal_db, "SELECT x FROM t"])
+    now_l = sorted(os.listdir(TMP))
+    check("query WAL database without creating sidecars",
+          rc == 0 and b"42" in out and not os.path.exists(wal_db + "-wal") and not os.path.exists(wal_db + "-shm"),
+          (rc, out[:80], err[:80], sorted(set(now_l) - set(had))))
+    # MCP cancel stops a runaway query and worker stays healthy
+    mq = Mcp()
+    mq.init("2025-03-26")
+    mq.rid += 1
+    qid = mq.rid
+    mq.send({"jsonrpc": "2.0", "id": qid, "method": "tools/call",
+             "params": {"name": "query", "arguments": {"db": db, "sql": "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c", "timeout": 30}}})
+    time.sleep(0.3)
+    mq.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": qid}})
+    quiet_q, resp_q = mq.await_no_id(qid, 1.5)
+    alive_q = mq.req("ping", timeout=3) is not None
+    tq, errq = mq.tool("query", {"db": db, "sql": "SELECT 1 AS n"}, timeout=5)
+    mq.close()
+    check("mcp cancel stops runaway query and suppresses result",
+          quiet_q and alive_q and (not errq) and tq.splitlines()[-1].strip() == "1",
+          (quiet_q, alive_q, errq, tq[:80], resp_q))
 
     # ---------- system tools must not resolve from the CWD ----------
     hd = os.path.join(TMP, "hijack")
@@ -585,6 +791,8 @@ def main():
     if not dead:
         rp.kill()
     check("restart kills by held handle (json)", rc == 0 and dead and rj.get("kill", [{}])[0].get("ok") is True, (rc, out[:160], err[:100]))
+    rc, out, err = run_cli(["restart", "--pid", "4", "--no-relaunch", "--dry-run"])
+    check("restart refuses critical process", rc != 0 and b"critical" in err, (rc, err[:140]))
 
     # ---------- MCP stdin EOF cancels a running run child (no orphan) ----------
     orphan = os.path.join(TMP, "ffrorphan.exe")
@@ -636,6 +844,23 @@ def main():
           rc_h == 0 and hang_el < 2.5 and gone, (rc_h, round(hang_el, 2), gone))
 
     # ---------- fetch(out=PATH) also uses the Job/watcher path ----------
+    port4, hold4, gone4 = start_hang_http()
+    mso = Mcp()
+    mso.init("2025-03-26")
+    mso.rid += 1
+    sid = mso.rid
+    mso.send({"jsonrpc": "2.0", "id": sid, "method": "tools/call",
+              "params": {"name": "fetch", "arguments": {"url": "http://127.0.0.1:%d/hang" % port4, "timeout": 0}}})
+    time.sleep(0.6)
+    mso.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": sid}})
+    quiet_s, resp_s = mso.await_no_id(sid, 1.0)
+    closed4 = gone4.wait(2.0)
+    alive_s = mso.req("ping", timeout=3) is not None
+    hold4.set()
+    mso.close()
+    check("mcp cancel terminates fetch stdout curl",
+          quiet_s and closed4 and alive_s, (quiet_s, closed4, alive_s, resp_s))
+
     port2, hold2, gone2 = start_hang_http()
     mc = Mcp()
     mc.init("2025-03-26")
@@ -724,6 +949,8 @@ def main():
                 '[mcp_servers.ff]\n'
                 'command = "C:/old/stale/ffr.exe"\n'
                 'args = ["mcp"]\n'
+                'enabled = true\n'
+                'startup_timeout_sec = 12\n'
                 '\n'
                 '[profiles.dev]\n'
                 'x = 1\n')
@@ -774,6 +1001,7 @@ def main():
           and ff_d1.get("args") == ["mcp"]
           and "fake/inside/string" in d1c.get("developer_instructions", "")
           and "C:/old/stale/ffr.exe" not in cx1
+          and ff_d1.get("enabled") is True and ff_d1.get("startup_timeout_sec") == 12
           and d1c.get("mcp_servers", {}).get("other", {}).get("command") == "keep-me"
           and d1c.get("profiles", {}).get("dev", {}).get("x") == 1, cx1[:400])
 
@@ -842,6 +1070,7 @@ def main():
           p2.returncode == 0 and isinstance(ff_d2, dict) and ff_d2.get("command") == d2f
           and ff_d2.get("args") == ["mcp"]
           and "fake/inside/string" in d2c.get("developer_instructions", "")
+          and ff_d2.get("enabled") is True and ff_d2.get("startup_timeout_sec") == 12
           and (d1f not in cx2)
           and c2.get("mcpServers", {}).get("ff", {}).get("command") == d2 and sc2.get("command") == d2,
           (p2.returncode, cx2[:200], c2.get("mcpServers", {}).get("ff")))
@@ -872,6 +1101,17 @@ def main():
     check("install.ps1 CC Switch schema without enabled_codex fails",
           p_bad.returncode != 0 and "enabled_codex" in (p_bad.stdout + p_bad.stderr),
           (p_bad.returncode, p_bad.stdout[-160:], p_bad.stderr[-220:]))
+
+    fake_exe = os.path.join(inst_root, "notffr.exe")
+    shutil.copyfile(r"C:\Windows\System32\ping.exe", fake_exe)
+    bad_inst_dir = os.path.join(inst_root, "inst_bad_exe")
+    p_badexe = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
+                               "-Exe", fake_exe, "-InstallDir", bad_inst_dir,
+                               "-SkipClaude", "-SkipCodex", "-SkipPath", "-SkipCcSwitch"],
+                              capture_output=True, text=True, timeout=120, env=inst_env)
+    check("install.ps1 rejects unverified/non-ffr exe",
+          p_badexe.returncode != 0 and not os.path.exists(os.path.join(bad_inst_dir, "ffr.exe")),
+          (p_badexe.returncode, (p_badexe.stdout + p_badexe.stderr)[-200:]))
 
     # ---------- FFI smoke ----------
     rc, out, err = run_cli(["sysinfo", "--json"])

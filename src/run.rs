@@ -289,6 +289,22 @@ struct RunOut {
     truncated: bool,
 }
 
+#[cfg(windows)]
+fn resume_process(child: &std::process::Child) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtResumeProcess(h: *mut std::ffi::c_void) -> i32;
+    }
+    let h = child.as_raw_handle();
+    unsafe { NtResumeProcess(h) == 0 }
+}
+
+#[cfg(not(windows))]
+fn resume_process(_child: &std::process::Child) -> bool {
+    true
+}
+
 fn run_captured(
     mut cmd: Command,
     stdin_data: Option<Vec<u8>>,
@@ -301,21 +317,27 @@ fn run_captured(
     } else {
         cmd.stdin(Stdio::null());
     }
+    // Create the job before spawning; spawn suspended so the child cannot start
+    // (or create descendants) before it is assigned to the kill-on-close job.
+    let job = winjob::Job::new();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
     }
     let t0 = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Err(format!("ff run: cannot start: {}", e)),
     };
-    let job = winjob::Job::new();
     let job_ok = job
         .as_ref()
         .map(|j| j.assign_child(&child))
         .unwrap_or(false);
+    if !resume_process(&child) {
+        kill_tree(job.as_ref(), job_ok, &mut child);
+        return Err("ff run: cannot resume child process".to_string());
+    }
     let wthread = child.stdin.take().map(|mut si| {
         let d = stdin_data.unwrap_or_default();
         thread::spawn(move || {
@@ -488,12 +510,15 @@ pub fn cmd_run(a: &Args, cx: &mut Ctx) -> CmdResult {
     let cwd = a.opt_str("cwd");
     let timeout = a.float_or("timeout", 0.0);
     let max_bytes = {
+        const MAX_CAPTURE_CAP: i64 = 64 * 1024 * 1024;
         let m = a.int_or("max_bytes", OUT_CAP);
-        if m <= 0 {
-            usize::MAX
-        } else {
-            m as usize
+        if m <= 0 || m > MAX_CAPTURE_CAP {
+            return Err(format!(
+                "ff run: --max-bytes must be between 1 and {} (got {})",
+                MAX_CAPTURE_CAP, m
+            ));
         }
+        m as usize
     };
     let stdin_data: Option<Vec<u8>> = if let Some(s) = a.opt_str("stdin") {
         if s == "-" {
@@ -564,12 +589,25 @@ fn elevate_run(
     )
 }
 
+pub fn elev_helper(args: &[String]) -> i32 {
+    #[cfg(windows)]
+    {
+        imp_elevate::helper_main(args)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        1
+    }
+}
+
 #[cfg(windows)]
 mod imp_elevate {
     use super::*;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
 
     #[repr(C)]
     struct ShellExecuteInfoW {
@@ -610,8 +648,8 @@ mod imp_elevate {
     }
 
     fn quote_arg(s: &str) -> String {
-        // MSVCRT-style quoting for one argv element (also OK for cmd.exe).
-        if !s.is_empty() && !s.contains([' ', '\t', '"', '&', '|', '<', '>', '^', '%', '!']) {
+        // MSVCRT-style quoting for one argv element.
+        if !s.is_empty() && !s.contains([' ', '\t', '"']) {
             return s.to_string();
         }
         let mut out = String::from("\"");
@@ -640,7 +678,7 @@ mod imp_elevate {
         out
     }
 
-    fn read_file_capped(path: &std::path::Path, max_bytes: usize) -> (Vec<u8>, u64) {
+    fn read_file_capped(path: &Path, max_bytes: usize) -> (Vec<u8>, u64) {
         let mut f = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(_) => return (Vec::new(), 0),
@@ -664,6 +702,25 @@ mod imp_elevate {
         (out, total)
     }
 
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn clean_current_exe() -> Result<String, String> {
+        let p = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
+        let s = p.to_string_lossy().into_owned();
+        if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+            Ok(format!("\\\\{}", rest))
+        } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+            Ok(rest.to_string())
+        } else {
+            Ok(s)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn elevate_run(
         shell: &str,
@@ -685,70 +742,42 @@ mod imp_elevate {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&tmp).map_err(|e| format!("ff run: {}", e))?;
+        let _cleanup = TempCleanup(tmp.clone());
         let out_f = tmp.join("out.txt");
         let err_f = tmp.join("err.txt");
-        let code_f = tmp.join("code.txt");
-        let wrapper = tmp.join("run.cmd");
+        let stdin_f = tmp.join("stdin.txt");
+        std::fs::File::create(&out_f).map_err(|e| format!("ff run: {}", e))?;
+        std::fs::File::create(&err_f).map_err(|e| format!("ff run: {}", e))?;
         let has_stdin = stdin_data.is_some();
-        if let Some(d) = stdin_data {
-            let _ = std::fs::write(tmp.join("stdin.txt"), d);
+        if let Some(d) = &stdin_data {
+            std::fs::write(&stdin_f, d).map_err(|e| format!("ff run: {}", e))?;
         }
-        // body that performs the actual command
-        let joined = toks.join(" ");
-        let mut body = String::new();
-        body.push_str("@echo off\r\n");
-        if let Some(c) = cwd {
-            body.push_str(&format!("cd /D {} >nul\r\n", quote_arg(c)));
-        }
-        for e in envs {
-            body.push_str(&format!("set {}\r\n", e));
-        }
-        match shell {
-            "none" | "" => {
-                let mut line = String::new();
-                for (i, t) in toks.iter().enumerate() {
-                    if i > 0 {
-                        line.push(' ');
-                    }
-                    line.push_str(&quote_arg(t));
-                }
-                body.push_str(&line);
-            }
-            "cmd" => body.push_str(&joined),
-            "ps" | "pwsh" => {
-                let exe = if shell == "ps" {
-                    crate::util::powershell_path()
-                } else {
-                    crate::util::path_lookup("pwsh.exe")
-                };
-                body.push_str(&format!(
-                    "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
-                    exe,
-                    super::ps_encoded(&joined)
-                ));
-            }
-            other => {
-                let _ = std::fs::remove_dir_all(&tmp);
-                return Err(format!("ff run --elevate: unknown shell '{}'", other));
-            }
-        }
-        if has_stdin {
-            body.push_str(&format!(
-                " < {}",
-                quote_arg(&tmp.join("stdin.txt").to_string_lossy())
-            ));
-        }
-        body.push_str(&format!(
-            " > {} 2> {}\r\necho %ERRORLEVEL% > {}\r\n",
-            quote_arg(&out_f.to_string_lossy()),
-            quote_arg(&err_f.to_string_lossy()),
-            quote_arg(&code_f.to_string_lossy())
-        ));
-        std::fs::write(&wrapper, body).map_err(|e| format!("ff run: {}", e))?;
+        // The elevated helper (this same ffr binary, hidden __elevrun subcommand)
+        // receives argv/cwd/env as structured JSON and spawns the target directly,
+        // so shell=none arguments never pass through cmd.exe's parser.
+        let cfg = serde_json::json!({
+            "shell": shell,
+            "toks": toks,
+            "cwd": cwd,
+            "env": envs,
+            "stdin_path": if has_stdin { Some(stdin_f.to_string_lossy().into_owned()) } else { None },
+            "stdout_path": out_f.to_string_lossy().into_owned(),
+            "stderr_path": err_f.to_string_lossy().into_owned(),
+        });
+        let cfg_path = tmp.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string(&cfg).map_err(|e| format!("ff run: {}", e))?,
+        )
+        .map_err(|e| format!("ff run: {}", e))?;
 
+        let helper = clean_current_exe()?;
         let verb = w("runas");
-        let file = w(&crate::util::sys32_path("cmd.exe"));
-        let params = w(&format!("/D /C {}", quote_arg(&wrapper.to_string_lossy())));
+        let file = w(&helper);
+        let params = w(&format!(
+            "__elevrun {}",
+            quote_arg(&cfg_path.to_string_lossy())
+        ));
         let mut sei = ShellExecuteInfoW {
             cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
             f_mask: 0x0000_0040, // SEE_MASK_NOCLOSEPROCESS
@@ -770,16 +799,13 @@ mod imp_elevate {
         let ok = unsafe { ShellExecuteExW(&mut sei) };
         if ok == 0 {
             let e = std::io::Error::last_os_error();
-            let _ = std::fs::remove_dir_all(&tmp);
             return Err(format!("ff run --elevate: UAC elevation failed: {}", e));
         }
-        // wait with timeout
-        let mut timed_out = false;
         if sei.h_process.is_null() {
-            let _ = std::fs::remove_dir_all(&tmp);
             return Err("ff run --elevate: no process handle".to_string());
         }
-        // Track the elevated wrapper in a job too, so a timeout kills the whole tree.
+        let mut timed_out = false;
+        // Track the elevated helper in a job too, so a timeout kills the tree.
         let job = super::winjob::Job::new();
         let job_ok = job
             .as_ref()
@@ -826,17 +852,8 @@ mod imp_elevate {
         }
         let (outb, out_total) = read_file_capped(&out_f, max_bytes);
         let (errb, err_total) = read_file_capped(&err_f, max_bytes);
-        let _ = std::fs::remove_dir_all(&tmp);
         let ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-        let exit = if timed_out {
-            124
-        } else {
-            // the elevated cmd's exit code is also echoed into code.txt
-            std::fs::read_to_string(&code_f)
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok())
-                .unwrap_or(code as i32)
-        };
+        let exit = if timed_out { 124 } else { code as i32 };
         let truncated = out_total as usize > outb.len() || err_total as usize > errb.len();
         let r = RunOut {
             exit,
@@ -847,5 +864,156 @@ mod imp_elevate {
             truncated,
         };
         super::emit_run(a, cx, &r)
+    }
+
+    // Hidden helper entry: __elevrun <config.json>.  Runs with the user's
+    // elevated token (invoked via ShellExecuteExW runas) and executes the
+    // configured command directly with stdin/stdout/stderr redirected to files.
+    pub fn helper_main(args: &[String]) -> i32 {
+        let Some(cfg_path) = args.first() else {
+            return 2;
+        };
+        let raw = match std::fs::read_to_string(cfg_path) {
+            Ok(s) => s,
+            Err(_) => return 2,
+        };
+        let cfg: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(_) => return 2,
+        };
+        let shell = cfg.get("shell").and_then(|v| v.as_str()).unwrap_or("none");
+        let toks: Vec<String> = cfg
+            .get("toks")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if toks.is_empty() {
+            return 2;
+        }
+        let cwd = cfg
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let envs: Vec<String> = cfg
+            .get("env")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stdin_path = cfg.get("stdin_path").and_then(|v| v.as_str());
+        let out_path = cfg.get("stdout_path").and_then(|v| v.as_str());
+        let err_path = cfg.get("stderr_path").and_then(|v| v.as_str());
+
+        let write_err = |msg: &str| {
+            if let Some(p) = err_path {
+                let _ = std::fs::write(p, msg.as_bytes());
+            }
+        };
+
+        let mut cmd = match shell {
+            "none" | "" => {
+                let mut c = Command::new(&toks[0]);
+                c.args(&toks[1..]);
+                c
+            }
+            "cmd" => {
+                let mut c = Command::new(crate::util::sys32_path("cmd.exe"));
+                c.raw_arg(format!("/D /S /C \"{}\"", toks.join(" ")));
+                c
+            }
+            "ps" | "pwsh" => {
+                let exe = if shell == "ps" {
+                    crate::util::powershell_path()
+                } else {
+                    crate::util::path_lookup("pwsh.exe")
+                };
+                let mut c = Command::new(exe);
+                c.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    &super::ps_encoded(&toks.join(" ")),
+                ]);
+                c
+            }
+            other => {
+                write_err(&format!("ff run --elevate: unknown shell '{}'", other));
+                return 2;
+            }
+        };
+        if let Some(d) = cwd {
+            cmd.current_dir(d);
+        }
+        for e in &envs {
+            if let Some((k, v)) = e.split_once('=') {
+                cmd.env(k, v);
+            }
+        }
+        if let Some(sp) = stdin_path {
+            match std::fs::File::open(sp) {
+                Ok(f) => {
+                    cmd.stdin(Stdio::from(f));
+                }
+                Err(e) => {
+                    write_err(&format!("ff run: cannot open stdin file: {}", e));
+                    return 1;
+                }
+            }
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        if let Some(p) = out_path {
+            match std::fs::File::create(p) {
+                Ok(f) => {
+                    cmd.stdout(Stdio::from(f));
+                }
+                Err(e) => {
+                    write_err(&format!("ff run: cannot create stdout file: {}", e));
+                    return 1;
+                }
+            }
+        }
+        if let Some(p) = err_path {
+            match std::fs::File::create(p) {
+                Ok(f) => {
+                    cmd.stderr(Stdio::from(f));
+                }
+                Err(_) => return 1,
+            }
+        }
+        cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+        let job = winjob::Job::new();
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                write_err(&format!("ff run: cannot start: {}", e));
+                return 1;
+            }
+        };
+        if let Some(j) = &job {
+            let _ = j.assign_child(&child);
+        }
+        if !super::resume_process(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            write_err("ff run: cannot resume child process");
+            return 1;
+        }
+        match child.wait() {
+            Ok(st) => st.code().unwrap_or(1),
+            Err(e) => {
+                write_err(&format!("ff run: wait failed: {}", e));
+                1
+            }
+        }
     }
 }

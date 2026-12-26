@@ -18,7 +18,14 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
         return db_find(a, cx);
     }
     let root = abspath_str(&a.str("path"));
-    let limit = a.opt_i("limit").unwrap_or(200);
+    let raw_limit = a.opt_i("limit").unwrap_or(200);
+    if !(0..=100_000).contains(&raw_limit) {
+        return Err(format!(
+            "ff find: --limit must be between 0 and 100000 (got {})",
+            raw_limit
+        ));
+    }
+    let limit = if raw_limit == 0 { 100_000 } else { raw_limit };
     let name_raw = a.opt_str("name");
     let name = name_raw.clone().filter(|s| !s.is_empty());
     let min_size = a.opt_f("min_size").unwrap_or(0.0);
@@ -43,7 +50,7 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
     let budget = crate::util::budget_arg(a)?;
     let use_state = budget.is_some() || a.opt_str("state").map(|s| !s.is_empty()).unwrap_or(false);
     let sp: Option<String> = if use_state {
-        Some(resolve_state(a, "find", &root))
+        Some(resolve_state(a, "find", &root)?)
     } else {
         None
     };
@@ -116,6 +123,9 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut q = DirQueue::new(&root, pending, budget);
     let mut truncated = false;
     'outer: while let Some(d) = q.next() {
+        if crate::mcp::cancel_requested() {
+            return Ok(1);
+        }
         let rd = match fs::read_dir(&d) {
             Ok(r) => r,
             Err(_) => {
@@ -123,7 +133,10 @@ pub fn cmd_find(a: &Args, cx: &mut Ctx) -> CmdResult {
                 continue;
             }
         };
-        for ent in rd {
+        for (ent_idx, ent) in rd.enumerate() {
+            if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+                return Ok(1);
+            }
             let e = match ent {
                 Ok(e) => e,
                 Err(_) => continue,

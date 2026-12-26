@@ -1,8 +1,12 @@
 // index.rs — SQLite index: index / diff / query / --db variants of du, big, recent, find
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 
@@ -17,20 +21,81 @@ const SCHEMA_ENTRIES: &str =
     "CREATE TABLE entries(path TEXT PRIMARY KEY, kind INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID";
 const SCHEMA_META: &str = "CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)";
 
+fn header_is_wal(p: &Path) -> bool {
+    let mut h = [0u8; 100];
+    match fs::File::open(p).and_then(|mut f| f.read_exact(&mut h)) {
+        Ok(()) => h[18] == 2 && h[19] == 2,
+        Err(_) => false,
+    }
+}
+
+fn sqlite_uri_immutable(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file:");
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out.push_str("?immutable=1");
+    out
+}
+
 fn open_ro(path: &str) -> Result<Connection, String> {
     let ap = abspath_str(path);
-    if !std::path::Path::new(&ap).exists() {
+    let ap_path = Path::new(&ap);
+    if !ap_path.exists() {
         return Err(format!("ff: index not found: {}", ap));
     }
-    // SQLITE_OPEN_READ_ONLY: the file is never writable, and no journal/WAL is created.
-    let conn = Connection::open_with_flags(
-        &ap,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| format!("ff: {}", e))?;
+    if ap_path.is_dir() {
+        return Err(format!("ff: index is a directory: {}", ap));
+    }
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let open_path: String;
+    let wal_mode = header_is_wal(ap_path);
+    let wal_path = format!("{}-wal", ap);
+    let shm_path = format!("{}-shm", ap);
+    if wal_mode && !Path::new(&wal_path).exists() {
+        // A clean/checkpointed WAL database has no -wal/-shm sidecars. Opening it
+        // normally with SQLite would create them even in read-only mode; immutable
+        // mode reads the main database without touching the directory.
+        open_path = sqlite_uri_immutable(ap_path);
+        flags |= OpenFlags::SQLITE_OPEN_URI;
+    } else if wal_mode && Path::new(&wal_path).exists() && !Path::new(&shm_path).exists() {
+        return Err(format!(
+            "ff: refusing to open WAL database read-only without creating its -shm sidecar: {} (close the writer or checkpoint first)",
+            ap
+        ));
+    } else {
+        open_path = ap.clone();
+    }
+    let conn = Connection::open_with_flags(&open_path, flags).map_err(|e| format!("ff: {}", e))?;
     conn.execute_batch("PRAGMA query_only=ON")
         .map_err(|e| format!("ff: {}", e))?;
     Ok(conn)
+}
+
+fn is_ff_index_file(path: &str) -> bool {
+    let Ok(conn) = open_ro(path) else {
+        return false;
+    };
+    let has_tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('entries','meta')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_tables < 2 {
+        return false;
+    }
+    conn.prepare("SELECT k, v FROM meta LIMIT 1").is_ok()
+        && conn
+            .prepare("SELECT path, kind, size, mtime FROM entries LIMIT 1")
+            .is_ok()
 }
 
 fn db_meta(conn: &Connection) -> HashMap<String, String> {
@@ -58,13 +123,40 @@ fn isqrt(x: u64) -> usize {
     r
 }
 
+struct BuildCleanup {
+    tmp: String,
+}
+impl Drop for BuildCleanup {
+    fn drop(&mut self) {
+        for suf in ["", "-journal", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{}", self.tmp, suf));
+        }
+    }
+}
+
 pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     let root = abspath_str(&a.str("path"));
-    let db = abspath_str(&a.str("db"));
-    let tmp = format!("{}.building", db);
-    for suf in ["", "-journal", "-wal", "-shm"] {
-        let _ = fs::remove_file(format!("{}{}", tmp, suf));
+    let db_raw = a.str("db");
+    if db_raw.trim().is_empty() {
+        return Err("ff index: --db must not be empty".to_string());
     }
+    let db = abspath_str(&db_raw);
+    let db_path = Path::new(&db);
+    if db_path.is_dir() {
+        return Err(format!("ff index: --db is a directory: {}", db));
+    }
+    if db_path.exists() && !is_ff_index_file(&db) {
+        return Err(format!(
+            "ff index: refusing to overwrite existing non-index file: {}",
+            db
+        ));
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = format!("{}.{}.{}.building", db, std::process::id(), nonce);
+    let _cleanup = BuildCleanup { tmp: tmp.clone() };
     let conn = Connection::open(&tmp).map_err(|e| format!("ff index: {}", e))?;
     conn.execute_batch(
         "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; \
@@ -91,6 +183,9 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     conn.execute_batch("BEGIN")
         .map_err(|e| format!("ff index: {}", e))?;
     while let Some(d) = stack.pop() {
+        if crate::mcp::cancel_requested() {
+            return Err("ff index: cancelled".to_string());
+        }
         let rd = match fs::read_dir(&d) {
             Ok(r) => r,
             Err(_) => {
@@ -98,7 +193,10 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
                 continue;
             }
         };
-        for ent in rd {
+        for (ent_idx, ent) in rd.enumerate() {
+            if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+                return Err("ff index: cancelled".to_string());
+            }
             let e = match ent {
                 Ok(e) => e,
                 Err(_) => continue,
@@ -297,9 +395,14 @@ pub fn cmd_diff(a: &Args, cx: &mut Ctx) -> CmdResult {
         }
     };
 
+    let mut diff_ix = 0usize;
     loop {
         if e1.is_none() && e2.is_none() {
             break;
+        }
+        diff_ix += 1;
+        if diff_ix.is_multiple_of(4096) && crate::mcp::cancel_requested() {
+            return Ok(1);
         }
         let take1 = match (&e1, &e2) {
             (Some(x), Some(y)) => x.path < y.path,
@@ -533,12 +636,45 @@ fn sql_err_msg(e: &rusqlite::Error) -> String {
     s
 }
 
+const MAX_QUERY_ROWS: i64 = 100_000;
+const MAX_QUERY_VALUE_BYTES: usize = 1024 * 1024;
+const MAX_QUERY_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const QUERY_DEFAULT_TIMEOUT: f64 = 30.0;
+
+fn query_interrupted(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::OperationInterrupted
+    )
+}
+
+fn query_err(e: &rusqlite::Error) -> String {
+    if query_interrupted(e) {
+        "ff query: query timed out or was cancelled".to_string()
+    } else {
+        format!("ff query: {}", sql_err_msg(e))
+    }
+}
+
 pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
-    let conn = open_ro(&a.str("db"))?;
+    let mut conn = open_ro(&a.str("db"))?;
+    let timeout = a.float_or("timeout", QUERY_DEFAULT_TIMEOUT);
+    if !timeout.is_finite() || timeout <= 0.0 || timeout > 86400.0 {
+        return Err(format!(
+            "ff query: --timeout must be a finite number of seconds in (0, 86400] (got {})",
+            timeout
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+    conn.progress_handler(
+        1000,
+        Some(move || crate::mcp::cancel_requested() || Instant::now() >= deadline),
+    )
+    .map_err(|e| format!("ff query: {}", e))?;
     let sql = a.str("sql");
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
-        Err(e) => return Err(format!("ff query: {}", sql_err_msg(&e))),
+        Err(e) => return Err(query_err(&e)),
     };
     // query_only + READ_ONLY stop writes, but ATTACH / VACUUM INTO still create files.
     // Reject anything SQLite itself does not consider a read-only statement.
@@ -546,32 +682,71 @@ pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
         return Err("ff query: only read-only statements are allowed".to_string());
     }
     let cols: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
-    let limit = a.opt_i("limit").unwrap_or(1000);
+    let raw_limit = a.opt_i("limit").unwrap_or(1000);
+    if !(0..=MAX_QUERY_ROWS).contains(&raw_limit) {
+        return Err(format!(
+            "ff query: --limit must be between 0 and {} (got {})",
+            MAX_QUERY_ROWS, raw_limit
+        ));
+    }
+    let limit = if raw_limit == 0 {
+        MAX_QUERY_ROWS
+    } else {
+        raw_limit
+    };
     let mut rows: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let mut total_value_bytes: usize = 0;
     {
         let mut rs = match stmt.query([]) {
             Ok(r) => r,
-            Err(e) => return Err(format!("ff query: {}", sql_err_msg(&e))),
+            Err(e) => return Err(query_err(&e)),
         };
-        let mut i: i64 = 0;
         loop {
-            if limit != 0 && i >= limit {
-                break;
+            if crate::mcp::cancel_requested() || Instant::now() >= deadline {
+                return Err("ff query: query timed out or was cancelled".to_string());
             }
             match rs.next() {
                 Ok(Some(r)) => {
+                    if rows.len() as i64 >= limit {
+                        truncated = true;
+                        break;
+                    }
                     let mut pairs: Vec<(&str, Value)> = Vec::new();
                     for (ci, c) in cols.iter().enumerate() {
-                        let v = r.get_ref(ci).map(sql_json).unwrap_or(Value::Null);
-                        pairs.push((c.as_str(), v));
+                        let vr = r.get_ref(ci).map_err(|e| query_err(&e))?;
+                        let vlen = match &vr {
+                            ValueRef::Text(t) | ValueRef::Blob(t) => t.len(),
+                            _ => 0,
+                        };
+                        if vlen > MAX_QUERY_VALUE_BYTES {
+                            return Err(format!(
+                                "ff query: result value exceeds {} bytes in column '{}'",
+                                MAX_QUERY_VALUE_BYTES, c
+                            ));
+                        }
+                        total_value_bytes = total_value_bytes.saturating_add(vlen);
+                        if total_value_bytes > MAX_QUERY_TOTAL_BYTES {
+                            return Err(format!(
+                                "ff query: result set exceeds {} bytes of values; reduce columns/rows",
+                                MAX_QUERY_TOTAL_BYTES
+                            ));
+                        }
+                        pairs.push((c.as_str(), sql_json(vr)));
                     }
                     rows.push(obj(pairs));
                 }
                 Ok(None) => break,
-                Err(e) => return Err(format!("ff query: {}", sql_err_msg(&e))),
+                Err(e) => return Err(query_err(&e)),
             }
-            i += 1;
         }
+    }
+    if truncated {
+        let _ = writeln!(
+            cx.err,
+            "[query: truncated at {} row(s); add SQL LIMIT/WHERE or use --limit]",
+            limit
+        );
     }
     match fmt_of(a) {
         "json" => {
@@ -582,6 +757,7 @@ pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
                 ),
                 ("items", Value::Array(rows)),
                 ("count", jnum_u(0)),
+                ("truncated", Value::Bool(truncated)),
             ]);
             // count must equal number of items
             let mut d = doc.as_object().unwrap().clone();
@@ -630,13 +806,6 @@ pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
 // --------------------------------------------------------------------------- //
 // --db variants
 // --------------------------------------------------------------------------- //
-fn count_slashes_back(s: &str) -> usize {
-    s.matches('\\').count()
-}
-fn count_slashes_fwd(s: &str) -> usize {
-    s.matches('/').count()
-}
-
 pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
     let conn = open_ro(&a.str("db"))?;
     let meta = db_meta(&conn);
@@ -644,11 +813,6 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
     let depth = a.int_or("depth", 0).max(0) as usize;
     let top = a.int_or("top", 30);
     let is_nt = root.contains('\\') || (root.len() > 1 && root.as_bytes()[1] == b':');
-    let sep_cnt: fn(&str) -> usize = if is_nt {
-        count_slashes_back
-    } else {
-        count_slashes_fwd
-    };
     let depth_of = |p: &str| -> usize {
         if p == root {
             return 0;
@@ -678,7 +842,12 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
             .prepare("SELECT path, kind, size FROM entries")
             .map_err(|e| format!("ff: {}", e))?;
         let mut rs = stmt.query([]).map_err(|e| format!("ff: {}", e))?;
+        let mut row_ix = 0usize;
         while let Ok(Some(r)) = rs.next() {
+            row_ix += 1;
+            if row_ix.is_multiple_of(4096) && crate::mcp::cancel_requested() {
+                return Ok(1);
+            }
             let path: String = r.get(0).unwrap_or_default();
             let kind: i64 = r.get(1).unwrap_or(0);
             let size: i64 = r.get(2).unwrap_or(0);
@@ -700,6 +869,7 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
         ("files", jnum_u(rf)),
         ("size_h", vs_owned(human(rb))),
     ])];
+    let mut truncated = false;
     if depth >= 1 {
         let mut sub: Vec<(&String, &Pair)> = rolled
             .iter()
@@ -707,6 +877,9 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
             .collect();
         sub.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
         if top > 0 {
+            if sub.len() > top as usize {
+                truncated = true;
+            }
             sub.truncate(top as usize);
         }
         for (k, v) in sub {
@@ -724,8 +897,8 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
         ("files", jnum_u(rf)),
         ("db", vs_owned(a.str("db"))),
         ("status", vs_owned("index".to_string())),
+        ("truncated", Value::Bool(truncated)),
     ]);
-    let _ = sep_cnt;
     emit_rows(
         cx.out,
         a,
@@ -765,6 +938,9 @@ pub fn db_du(a: &Args, cx: &mut Ctx) -> CmdResult {
 pub fn db_big(a: &Args, cx: &mut Ctx) -> CmdResult {
     let conn = open_ro(&a.str("db"))?;
     let top = a.int_nz("top", 30);
+    if top < 0 {
+        return Err(format!("ff: --top must be >= 0 (got {})", top));
+    }
     let hours = a.float_nz("hours");
     let mut rows: Vec<Value> = Vec::new();
     let sql = if hours.is_some() {
@@ -777,20 +953,32 @@ pub fn db_big(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mapper = |r: &rusqlite::Row| -> rusqlite::Result<(String, i64, i64)> {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     };
+    let qlimit = top.saturating_add(1);
     let mut rs = if hours.is_some() {
-        stmt.query(params![cutoff, top])
+        stmt.query(params![cutoff, qlimit])
             .map_err(|e| format!("ff: {}", e))?
     } else {
-        stmt.query(params![top]).map_err(|e| format!("ff: {}", e))?
+        stmt.query(params![qlimit])
+            .map_err(|e| format!("ff: {}", e))?
     };
+    let mut ix = 0usize;
     while let Ok(Some(x)) = rs.next() {
+        ix += 1;
+        if ix.is_multiple_of(4096) && crate::mcp::cancel_requested() {
+            return Ok(1);
+        }
         if let Ok((p, s, m)) = mapper(x) {
             rows.push(file_row(&p, s.max(0) as u64, m));
         }
     }
+    let truncated = rows.len() as i64 > top;
+    if truncated {
+        rows.truncate(top as usize);
+    }
     let summary = obj(vec![
         ("db", vs_owned(a.str("db"))),
         ("status", vs_owned("index".to_string())),
+        ("truncated", Value::Bool(truncated)),
     ]);
     emit_rows(
         cx.out,
@@ -806,6 +994,9 @@ pub fn db_big(a: &Args, cx: &mut Ctx) -> CmdResult {
 pub fn db_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
     let conn = open_ro(&a.str("db"))?;
     let top = a.int_nz("top", 100);
+    if top < 0 {
+        return Err(format!("ff: --top must be >= 0 (got {})", top));
+    }
     let since = a.opt_str("since").filter(|s| !s.is_empty());
     let hours = a.opt_f("hours").unwrap_or(24.0);
     let cutoff: f64 = match since {
@@ -814,23 +1005,34 @@ pub fn db_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
     };
     let minb: i64 = (a.opt_f("min_size").unwrap_or(0.0) * 1048576.0) as i64;
     let mut rows: Vec<Value> = Vec::new();
+    let qlimit = top.saturating_add(1);
     {
         let mut stmt = conn
             .prepare("SELECT path, size, mtime FROM entries WHERE kind=0 AND mtime >= ? AND size >= ? ORDER BY mtime DESC LIMIT ?")
             .map_err(|e| format!("ff: {}", e))?;
         let mut rs = stmt
-            .query(params![cutoff as i64, minb, top])
+            .query(params![cutoff as i64, minb, qlimit])
             .map_err(|e| format!("ff: {}", e))?;
+        let mut ix = 0usize;
         while let Ok(Some(x)) = rs.next() {
+            ix += 1;
+            if ix.is_multiple_of(4096) && crate::mcp::cancel_requested() {
+                return Ok(1);
+            }
             let p: String = x.get(0).unwrap_or_default();
             let s: i64 = x.get(1).unwrap_or(0);
             let m: i64 = x.get(2).unwrap_or(0);
             rows.push(file_row(&p, s.max(0) as u64, m));
         }
     }
+    let truncated = rows.len() as i64 > top;
+    if truncated {
+        rows.truncate(top as usize);
+    }
     let summary = obj(vec![
         ("db", vs_owned(a.str("db"))),
         ("status", vs_owned("index".to_string())),
+        ("truncated", Value::Bool(truncated)),
     ]);
     emit_rows(
         cx.out,
@@ -845,10 +1047,14 @@ pub fn db_recent(a: &Args, cx: &mut Ctx) -> CmdResult {
 
 pub fn db_find(a: &Args, cx: &mut Ctx) -> CmdResult {
     let conn = open_ro(&a.str("db"))?;
-    let meta = db_meta(&conn);
-    let root = meta.get("root").cloned().unwrap_or_default();
-    let _ = root;
-    let limit = a.opt_i("limit").unwrap_or(200);
+    let raw_limit = a.opt_i("limit").unwrap_or(200);
+    if !(0..=100_000).contains(&raw_limit) {
+        return Err(format!(
+            "ff find: --limit must be between 0 and 100000 (got {})",
+            raw_limit
+        ));
+    }
+    let limit = if raw_limit == 0 { 100_000 } else { raw_limit };
     let min_size = a.opt_f("min_size").unwrap_or(0.0);
     let max_size = a.opt_f("max_size").unwrap_or(0.0);
     let days = a.opt_f("days").filter(|d| *d != 0.0);
@@ -871,7 +1077,12 @@ pub fn db_find(a: &Args, cx: &mut Ctx) -> CmdResult {
             .prepare("SELECT path, kind, size, mtime FROM entries ORDER BY path")
             .map_err(|e| format!("ff: {}", e))?;
         let mut rs = stmt.query([]).map_err(|e| format!("ff: {}", e))?;
+        let mut rix = 0usize;
         while let Ok(Some(x)) = rs.next() {
+            rix += 1;
+            if rix.is_multiple_of(4096) && crate::mcp::cancel_requested() {
+                return Ok(1);
+            }
             let path: String = x.get(0).unwrap_or_default();
             let kind: i64 = x.get(1).unwrap_or(0);
             let size: i64 = x.get(2).unwrap_or(0);
@@ -918,7 +1129,6 @@ pub fn db_find(a: &Args, cx: &mut Ctx) -> CmdResult {
             }
         }
     }
-    let _ = HashSet::<i32>::new();
     let summary = obj(vec![
         ("db", vs_owned(a.str("db"))),
         ("status", vs_owned("index".to_string())),

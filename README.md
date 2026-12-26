@@ -22,14 +22,16 @@ Everything is native Windows API (no Python/Electron runtime).
 
 - **Windows 10/11 x64** (primary target). The CLI file/search tools also compile on Unix; host-side tools are Windows-only and answer "Windows only" elsewhere.
 - **Build**: Rust stable (tested with 1.98) and the MSVC linker (VS 2022 Build Tools) for the `x86_64-pc-windows-msvc` target.
-- **Tests**: Python 3.8+.
+- **Tests**: Python 3.11+ (uses `tomllib`; missing it exits with a clear error).
 
 ## Build
 
 ```powershell
-cargo build --release --target x86_64-pc-windows-msvc
+cargo build --locked --release --target x86_64-pc-windows-msvc
 # -> target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
+
+`--locked` builds exactly the dependency versions pinned in `Cargo.lock`. Release binaries are not code-signed (no signing certificate); verify the SHA-256 printed by CI (`ffr.exe.sha256`) or build from source yourself.
 
 `.cargo/config.toml` adds MSVC `/DELAYLOAD` linker args for 8 host-only DLLs (`SHELL32`, `wevtapi`, `ADVAPI32`, `IPHLPAPI`, `USER32`, `RstrtMgr`, `GDI32`, `bcryptprimitives` + `delayimp.lib`): they are loaded on first use, cutting process startup from ~17 ms to ~10 ms with no behaviour change. Delete that file if you prefer plain linking.
 
@@ -43,9 +45,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 The script will:
 
-1. build `ffr.exe` with cargo if needed (or reuse an existing binary / the installed copy),
-2. install it to `%LOCALAPPDATA%\Programs\ffr\ffr.exe` and add that folder to the user PATH,
-3. register the `ff` MCP server in Claude Desktop's `claude_desktop_config.json`, Codex's `~/.codex/config.toml` (edited by `install_helper.py` with a TOML table scanner and verified by re-parsing with `tomllib`) and CC Switch's `mcp_servers` table with `enabled_codex = 1` (CC Switch registration is required by default; missing DB/Python/`enabled_codex` is an error unless `-SkipCcSwitch` is passed). Existing files are backed up as `*.bak-<timestamp>`; an existing `[mcp_servers.ff]` table is replaced in place; other MCP servers and CC Switch rows are left untouched.
+1. build `ffr.exe` with `cargo build --locked --release` if needed, or reuse an existing binary / the installed copy (both are validated by running `--version`: exit code 0 and `ff <version>` output),
+2. install it to `%LOCALAPPDATA%\Programs\ffr\ffr.exe` (verifying the copied SHA-256) and add that folder to the user PATH,
+3. register the `ff` MCP server in Claude Desktop's `claude_desktop_config.json`, Codex's `~/.codex/config.toml` (edited by `install_helper.py` with a TOML table scanner and verified by re-parsing with `tomllib`) and CC Switch's `mcp_servers` table with `enabled_codex = 1` (CC Switch registration is required by default; missing DB/Python/`enabled_codex` is an error unless `-SkipCcSwitch` is passed). Existing files are backed up as `*.bak-<timestamp>` (unique suffix if that name already exists); an existing `[mcp_servers.ff]` table is updated in place (extra keys, sub-tables and comments preserved); other MCP servers and CC Switch rows are left untouched.
 
 The Codex/CC Switch steps require Python 3.11+ (with `sqlite3` and `tomllib`).
 
@@ -60,14 +62,14 @@ If your agent can run shell commands, just give it this prompt:
 ```text
 Deploy the ffr MCP server on this Windows machine.
 1. If you have the ffr repo checked out, cd into it; if not, ask me for the local path (or clone it).
-2. Build if needed: cargo build --release --target x86_64-pc-windows-msvc
+2. Build if needed: cargo build --locked --release --target x86_64-pc-windows-msvc
    (if cargo is missing, install Rust from https://rustup.rs plus VS Build Tools first).
 3. Run: powershell -ExecutionPolicy Bypass -File .\install.ps1
    It installs to %LOCALAPPDATA%\Programs\ffr\ffr.exe, adds it to PATH, and merges the "ff" server
    into Claude Desktop's claude_desktop_config.json, ~\.codex\config.toml and CC Switch's mcp_servers
    table (existing configs are backed up first; an existing [mcp_servers.ff] block is updated to the
    new path; do not remove or modify other MCP servers).
-4. Verify the install output shows "ffr 3.3-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
+4. Verify the install output shows "ff 3.3-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
    and that the configs contain mcpServers.ff / [mcp_servers.ff] with command ...\ffr.exe, args ["mcp"]
    (and CC Switch shows ff enabled for Codex).
 5. When done, tell me to fully quit and restart Claude Desktop / Codex / CC Switch, then confirm the ff
@@ -154,53 +156,59 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 | `big` | Largest files under a tree (optional `hours` recency filter). |
 | `recent` | Files modified within the last N hours / since a date. |
 | `find` | Find files/dirs by name glob, size, age; `detail` gives stat rows. |
-| `grep` | Regex/literal search in files → `path:line:text`. `ignore_case`, `files_only`, `max`, `binary` (byte offset + printable snippet), `max_file_size_mb` (default 64; must be 0 = unlimited or a finite value ≤ 256 MiB, non-finite/>256 rejected; >32 MB text is streamed line-by-line, >32 MB binary + regex is scanned whole-file within a finite `max_file_size_mb`; unlimited is rejected for binary + regex; reads are bounded and re-checked; no mmap). |
-| `read` | Print lines of a file: `head` / `tail` (seeks for large files) / `start`+`lines` / `all`; `number` adds line numbers. |
-| `index` | Scan a tree once into a SQLite snapshot (`db`); `exclude` prunes directories (repeatable glob). |
+| `grep` | Regex/literal search in files → `path:line:text`. `ignore_case`, `files_only`, `max`, `binary` (byte offset + printable snippet), `max_file_size_mb` (default 64; must be 0 = unlimited or a finite value ≤ 256 MiB, non-finite/>256 rejected; >32 MB text is streamed line-by-line, >32 MB binary + regex is scanned whole-file within a finite `max_file_size_mb`; unlimited is rejected for binary + regex; reads are bounded and re-checked; no mmap; lines >4 MiB are truncated with a marker and counted; device/pipe paths rejected; rows stream directly, dedupe set capped). |
+| `read` | Print lines of a file: `head` / `tail` (large files scan backward in a bounded window) / `start`+`lines` / `all`; `number` adds line numbers. Lines >4 MiB are truncated with a marker; negative selectors and device/pipe paths are rejected. |
+| `index` | Scan a tree once into a SQLite snapshot (`db`); `exclude` prunes directories (repeatable glob). Refuses to overwrite an existing non-index file; builds in a unique temp DB (cleaned on failure/cancel) and replaces atomically. |
 | `diff` | Compare two index snapshots: added / removed / grew / shrank. |
-| `query` | Read-only SQL on an index. Tables: `entries(path, kind, size, mtime)`, `meta(k, v)`. |
+| `query` | Read-only SQL on an index. Tables: `entries(path, kind, size, mtime)`, `meta(k, v)`. `timeout` seconds (default 30, 1..86400, cancellable via SQLite's progress handler); cells >1 MiB / output >64 MiB / limit >100000 are truncated and flagged. WAL indexes without `-wal` open `immutable=1` without creating sidecars. |
 | `watch` | Windows: `ReadDirectoryChangesW` for N seconds; lists files that grew. |
-| `usn` | Windows (admin): NTFS USN journal changes since a time, resolved to full paths. |
+| `usn` | Windows (admin): NTFS USN journal changes since a time, resolved to full paths. Bounded (100k records / 500k MFT paths / 30 s); EOF is success; `--since` is parsed before opening the volume. |
 
 ### Host-side actions (22)
 
 | Tool | What it does |
 |---|---|
 | `run` | Run a host process and capture stdout/stderr/exit code. `shell` none\|sh\|bash\|cmd\|ps\|pwsh, `cwd`, `timeout` (kills the whole process tree on Windows), `stdin` (string) / `stdin_file`, `env` (`KEY=VALUE`), `max_bytes` per stream, `elevate` (UAC), `json`. |
-| `write` | Write / append / patch a file. Content: `text` or `stdin_file`; `append`, `mkdirs`. Patch: `old` + `new` (+ `all`), **byte-exact** (binary safe). `dry_run`. |
+| `write` | Write / append / patch a file. Content: `text` or `stdin_file`; `append`, `mkdirs`. Patch: `old` + `new` (+ `all`), **byte-exact** (binary safe); `new` is required (`new=""` deletes matched text), empty `old` is rejected; non-append writes are atomic. `dry_run`. |
 | `cp` | Copy files/directories: `paths=[SRC..., DST]`, `recursive`, `dry_run`. Refuses to copy a directory into itself. |
 | `mv` | Move/rename: `paths=[SRC..., DST]`. Refuses to overwrite an existing destination unless `force=true`; copy+delete fallback only on a real cross-volume error. `dry_run`. |
-| `rm` | Delete files/directories: `recursive`, `trash` (Recycle Bin), `dry_run`. |
+| `rm` | Delete files/directories: `recursive`, `trash` (Recycle Bin; requires a fixed volume with an available Recycle Bin, errors otherwise), `dry_run`. |
 | `mkdir` | Create directories: `parents`, `dry_run`. |
 | `touch` | Create empty files or bump mtime. |
 | `reg` | Read the registry: key like `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`; `value`, `max`. |
-| `eventlog` | Read the Windows Event Log: `log`, `max`, `level`, `event_id`, `since`, `messages`. |
+| `eventlog` | Read the Windows Event Log: `log`, `max` (1..10000; default 50), `level`, `event_id`, `since`, `messages`; cancellable. |
 | `svc` | List Windows services (name, state, start, pid, display; `filter`, `state`, `running`) or startup items (`startup`). |
 | `net` | TCP listeners + connections with owning process (IPv4 and IPv6; `listen`, `pid`). |
 | `sysinfo` | Host summary: hostname, CPU, memory, disks, screen size, uptime, pid, elevation. |
 | `handles` | Which processes hold a file/dir open (Restart Manager). |
 | `windows` | Top-level windows: hwnd, pid, process, title, class, visible, rect; `all`, `filter`. |
 | `clip` | Read clipboard text, or set it (`set`, `set_file`). |
-| `screen` | Capture the desktop to a PNG (`out`, default `%TEMP%\ff-screen-<ts>.png`). |
+| `screen` | Capture the desktop to a PNG (`out`, default `%TEMP%\ff-screen-<ns>.png` with a unique nanosecond timestamp). |
 | `schedule` | Windows scheduled tasks named `ff-<name>`: `list` / `add` (`at`, `cmd`, `daily`, `date`) / `del`. |
 | `open` | Open a file, folder or URL with the default program (ShellExecute). |
-| `fetch` | HTTP(S) request via the host's curl (`out`, `timeout`, `header`). `http://`/`https://` only, protocols restricted, max 10 redirects. |
-| `job` | Background jobs: `start` (`cmd`, `name`, `cwd`, `shell`), `list`, `logs` (streams; `tail`, `err`), `stop` (verifies process creation time — PID-reuse safe), `clean`. Logs live in `%TEMP%\ffjobs`. |
+| `fetch` | HTTP(S) request via the host's curl (`out`, `timeout`, `header`). `http://`/`https://` only, protocols restricted, max 10 redirects; curl runs with `-q` so `~/.curlrc` / `_curlrc` is ignored. |
+| `job` | Background jobs: `start` (`cmd`, `name`, `cwd`, `shell`), `list`, `logs` (streams; `tail`, `err`), `stop` (verifies process creation time for every PID — PID-reuse safe — and kills the verified descendant tree), `clean`. Logs live in `%TEMP%\ffjobs`. |
 | `batch` | Run several tool calls in one round trip: `calls=[{tool, args}, ...]` → `{"results": [{tool, ok, code, text}, ...]}`. |
-| `restart` | Kill all processes matching `name` (e.g. `notepad`, `claude`, `codex`) or `pid`, then delay-relaunch the main instance (`wait` seconds, default 2) with its original command line; MSIX/Store apps are relaunched through `explorer.exe shell:AppsFolder\<AUMID>`. `relaunch=false` kills only; `dry_run` previews. Critical system processes and itself are refused. |
+| `restart` | Kill all processes matching `name` (e.g. `notepad`, `claude`, `codex`) or `pid`, then delay-relaunch the main instance (`wait` seconds, default 2) with its original command line; MSIX/Store apps are relaunched through `explorer.exe shell:AppsFolder\<AUMID>`. `relaunch=false` kills only; `dry_run` previews. Critical system processes (including PID 4 / `IsProcessCritical`), self and critical names are refused; the relaunch uses the verified absolute exe path via `lpApplicationName` (no CWD search). |
 
 ## Safety & behaviour notes
 
 - Host-side tools act **with your user privileges and without confirmation prompts** — same as any script you run. Be deliberate with `rm`, `mv`, `write`.
 - `rm` is permanent unless `trash=true`; `mv` never overwrites silently (needs `force`).
 - `watch --seconds`, `--budget` and `restart --wait` are bounds-checked (finite, 0..86400 / 0..3600).
+- `write` patch mode requires `new` (`new=""` deletes the matched text) and rejects an empty `old`; writes (except `append`) go through a temp file and atomic replace. `rm --trash` refuses non-fixed volumes and drives without an available Recycle Bin.
+- `--state` files are magic-tagged (`ff-state-v1`) and written atomically; `du`/`big`/`recent`/`find`/`report` refuse an explicit state path that is a directory or an existing non-state file. `find --limit` is bounded (0..100000). Device/pipe paths (`\\.\...`, `//./...`, reserved DOS names) are rejected by `read`, `ls` and `grep`.
+- `read` and `grep` cap one line at 4 MiB (marker appended / counted) and reject negative selectors; large-file `read --tail` scans backward in a bounded window instead of loading the file, and `grep` streams rows without accumulating them.
+- `query` runs with a timeout (`--timeout`, default 30 s, 1..86400) and is cancellable via SQLite's progress handler; cell values cap at 1 MiB, output around 64 MiB, `limit` at 100000, and truncation is reported (`truncated` in JSON plus a stderr note). Read-only WAL DBs without `-wal` open `immutable=1`, creating no `-wal`/`-shm` sidecars.
+- `index` refuses to overwrite an existing non-index file, builds in a unique temp DB (cleaned on failure/cancel), and `db`-backed readers as well as `query`/`diff`/`job logs`/`usn`/`eventlog` check cancellation. `run --max-bytes` is 1..64 MiB (`0` rejected); `--elevate` passes argv/env/cwd directly to an `ffr __elevrun` helper (no cmd.exe re-parsing). `job stop` kills the verified descendant tree (creation time checked for every PID).
+- `restart` reads image name and creation time from the same handle, checks critical processes (incl. PID 4), and relaunches the verified absolute exe path directly. `fetch` passes `-q` (ignores `~/.curlrc`); `usn` is bounded (100k records / 500k paths / 30 s, EOF is success); `eventlog max` is 1..10000; `screen` default names use a unique nanosecond timestamp; release binaries are unsigned (verify the CI SHA-256 or build from source).
 - Over MCP, **`write stdin=true` and `run stdin="-"` are rejected** — host stdin is the JSON-RPC channel. (Both work in CLI mode.)
 - `restart` of the app that hosts the current MCP session (e.g. `claude`) drops that session's connection; the relaunch is scheduled first, so the app comes back after `wait` seconds.
 - `--elevate` on `run` triggers a UAC prompt; without it everything runs at the caller's integrity level.
 - MCP stdio limits: request lines ≤ 1 MiB, result text ≤ 2 MiB (explicit truncation marker), ≤ 32 calls per `batch` (shared 2 MiB budget), ≤ 8 concurrent `tools/call`; `notifications/cancelled` stops a running `watch`/`run`.
 - `grep` never memory-maps files (streams/reads instead), so a log rotated/truncated by another process cannot raise `EXCEPTION_IN_PAGE_ERROR` in the server.
 - `run` and `fetch` (both stdout and `out=FILE` modes) spawn into Job Objects with `KILL_ON_JOB_CLOSE`; fetch's curl is terminated on cancellation (with a direct PID-terminate fallback if Job assignment fails), and closing MCP stdin cancels in-flight tools and waits up to 1 s for workers before exiting, so spawned processes are not left orphaned and a stuck tool cannot block shutdown.
-- `install.ps1` never regex-edits TOML: `install_helper.py` scans top-level TOML table headers outside strings/comments, replaces only the real `[mcp_servers.ff]` table, reparses and compares the rest of the config, and writes atomically. CC Switch registration fails by default when the DB, Python 3.11+, or `enabled_codex` column is missing; only `-SkipCcSwitch` skips it.
+- `install.ps1` validates every reused/installed binary (`--version` exit code 0 and `ff <version>` output) and compares SHA-256 after copying; backups get unique suffixes; PATH insertion normalizes case/quotes and bounds length; Claude JSON shape and Python discovery (3.11+, `tomllib`, `sqlite3`, `py -3` candidate) are checked. It never regex-edits TOML: `install_helper.py` scans top-level TOML table headers outside strings/comments, updates only the real `[mcp_servers.ff]` table (preserving extra keys, sub-tables and comments), reparses and compares the rest of the config, and writes atomically. CC Switch registration fails by default when the DB, Python 3.11+, or `enabled_codex` column is missing; only `-SkipCcSwitch` skips it.
 
 ## Tests
 
@@ -208,7 +216,7 @@ Process startup is ~10 ms (`--version`) — faster than `findstr` with no argume
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-84 checks: MCP protocol negotiation / tool schema / stdin guards, MCP hardening (oversized request line, result/batch byte caps, valid JSON + `truncated` flags for large batches, escaped-tool-name batch budget, async `watch`, `notifications/cancelled` for `watch`/`run`/`fetch`, stdin-EOF cleanup without orphaned `run` children or a hung `fetch` (stdout and `out=FILE` modes), streaming `fetch`), filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), cwd-hijack, grep boundary/empty-pattern, >32 MB binary cross-chunk, unlimited-mode and huge/non-finite max-size rejection regressions, query read-only (ATTACH / VACUUM INTO), run tree-timeout, restart creation-time kill, time formatting / `--since` parsing, install.ps1 TOML-safe convergence + CC Switch upsert/fail-by-default checks, and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Needs a Windows desktop session; no admin rights required.
+114 checks: MCP protocol negotiation / tool schema / stdin guards, MCP hardening (oversized request line, result/batch byte caps, valid JSON + `truncated` flags for large batches, escaped-tool-name batch budget, async `watch`, `notifications/cancelled` for `watch`/`run`/`fetch`, stdin-EOF cleanup without orphaned `run` children or a hung `fetch` (stdout and `out=FILE` modes), streaming `fetch`), filesystem safety regressions (byte-exact patch, mv overwrite guard, cp self-inclusion, job PID-reuse guard, streaming logs), cwd-hijack, grep boundary/empty-pattern, >32 MB binary cross-chunk, unlimited-mode and huge/non-finite max-size rejection regressions, query read-only (ATTACH / VACUUM INTO), run tree-timeout, restart creation-time kill, time formatting / `--since` parsing, install.ps1 TOML-safe convergence + CC Switch upsert/fail-by-default checks, and an FFI smoke pass (sysinfo, svc, net, eventlog, handles, reg). Round-7 regressions cover state-file refusal/magic + pause/resume, write missing `--new` + atomicity, long-line/tail bounds and negative selectors, device-path rejection, `run` max_bytes=0 and direct elevated-helper argv/env/cwd, eventlog max bounds, index non-index refusal, WAL sidecar avoidance, query timeout/value cap/limit truncation, fetch `-q` ignoring `.curlrc`, MCP cancellation of runaway queries and `run` child trees, job descendant-tree kill, restart critical-process refusal, grep >32 MB binary literal `-i`, glob char classes, and installer Codex extra-key preservation + invalid-exe rejection. Needs a Windows desktop session; no admin rights required.
 
 ## Keywords / topics
 

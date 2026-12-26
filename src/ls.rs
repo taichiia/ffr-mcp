@@ -19,6 +19,7 @@ struct LsRow {
 
 pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
     let path = a.str("path");
+    crate::fsops::reject_device_path("ls", &path)?;
     let sort = a.str("sort"); // "" if missing
     let sort = if sort.is_empty() {
         "name".to_string()
@@ -35,7 +36,10 @@ pub fn cmd_ls(a: &Args, cx: &mut Ctx) -> CmdResult {
         Err(e) => return Err(format!("ff ls: {}", py_oserr(&e, &path))),
     };
     let mut rows: Vec<LsRow> = Vec::new();
-    for ent in rd {
+    for (idx, ent) in rd.enumerate() {
+        if idx % 4096 == 0 && crate::mcp::cancel_requested() {
+            return Ok(1);
+        }
         let e = match ent {
             Ok(e) => e,
             Err(_) => continue,

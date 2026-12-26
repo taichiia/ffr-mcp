@@ -260,6 +260,7 @@ pub mod imp2 {
         fn GlobalLock(h: HANDLE) -> *mut c_void;
         fn GlobalUnlock(h: HANDLE) -> i32;
         fn GlobalSize(h: HANDLE) -> usize;
+        fn GlobalFree(h: HANDLE) -> HANDLE;
     }
 
     fn open_clip_retry() -> bool {
@@ -348,31 +349,41 @@ pub mod imp2 {
         let mut u: Vec<u16> = text.encode_utf16().collect();
         u.push(0);
         let bytes = u.len() * 2;
-        if !open_clip_retry() {
-            return Err("ff clip: OpenClipboard failed".to_string());
+        // Allocate + fill the global memory BEFORE opening/emptying the clipboard,
+        // so an allocation failure leaves the existing clipboard untouched and
+        // never leaks the GMEM_MOVEABLE handle.
+        let h = unsafe {
+            GlobalAlloc(0x0002 /*GMEM_MOVEABLE*/, bytes)
+        };
+        if h.is_null() {
+            return Err("ff clip: GlobalAlloc failed".to_string());
         }
-        let ok = unsafe {
-            EmptyClipboard();
-            let h = GlobalAlloc(0x0002 /*GMEM_MOVEABLE*/, bytes);
-            if h.is_null() {
-                CloseClipboard();
-                return Err("ff clip: GlobalAlloc failed".to_string());
-            }
-            let p = GlobalLock(h) as *mut u16;
-            if p.is_null() {
-                CloseClipboard();
-                return Err("ff clip: GlobalLock failed".to_string());
-            }
+        let p = unsafe { GlobalLock(h) as *mut u16 };
+        if p.is_null() {
+            unsafe { GlobalFree(h) };
+            return Err("ff clip: GlobalLock failed".to_string());
+        }
+        unsafe {
             std::ptr::copy_nonoverlapping(u.as_ptr(), p, u.len());
             GlobalUnlock(h);
+        }
+        if !open_clip_retry() {
+            unsafe { GlobalFree(h) };
+            return Err("ff clip: OpenClipboard failed".to_string());
+        }
+        unsafe {
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                GlobalFree(h);
+                return Err("ff clip: EmptyClipboard failed".to_string());
+            }
             if SetClipboardData(13, h).is_null() {
                 CloseClipboard();
+                GlobalFree(h);
                 return Err("ff clip: SetClipboardData failed".to_string());
             }
             CloseClipboard();
-            true
-        };
-        let _ = ok;
+        }
         let _ = writeln!(cx.out, "clip: set {} chars", text.len());
         Ok(0)
     }
@@ -512,14 +523,19 @@ pub mod imp2 {
             return Err("ff screen: no screen metrics".to_string());
         }
         let out_path = a.opt_str("out").unwrap_or_else(|| {
-            let ts = std::time::SystemTime::now()
+            let ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            std::env::temp_dir()
-                .join(format!("ff-screen-{}.png", ts))
-                .to_string_lossy()
-                .into_owned()
+            let dir = std::env::temp_dir();
+            let mut n = ns;
+            loop {
+                let p = dir.join(format!("ff-screen-{}.png", n));
+                if !p.exists() {
+                    break p.to_string_lossy().into_owned();
+                }
+                n = n.wrapping_add(1);
+            }
         });
         let (rgb, ww, hh) = unsafe { capture(x, y, w, h)? };
         let png = encode_png(ww, hh, &rgb);

@@ -24,14 +24,16 @@
 
 - **Windows 10/11 x64**（主要目标）。CLI 文件/搜索工具也能在 Unix 编译；主机侧工具仅 Windows，其他平台返回 "Windows only"。
 - **构建**：Rust stable（在 1.98 上测试）+ MSVC 链接器（VS 2022 Build Tools），目标 `x86_64-pc-windows-msvc`。
-- **测试**：Python 3.8+。
+- **测试**：Python 3.11+（用到 `tomllib`；缺失时给出明确报错）。
 
 ## 构建
 
 ```powershell
-cargo build --release --target x86_64-pc-windows-msvc
+cargo build --locked --release --target x86_64-pc-windows-msvc
 # -> target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
+
+`--locked` 按 `Cargo.lock` 锁定依赖版本构建。发布二进制未做代码签名（没有签名证书）；请核对 CI 打印的 SHA-256（`ffr.exe.sha256`）或自行从源码构建。
 
 `.cargo/config.toml` 给 8 个只有主机侧工具才用到的 DLL 加了 MSVC `/DELAYLOAD` 链接参数（`SHELL32`、`wevtapi`、`ADVAPI32`、`IPHLPAPI`、`USER32`、`RstrtMgr`、`GDI32`、`bcryptprimitives` + `delayimp.lib`）：首次调用才加载，进程启动从 ~17 ms 降到 ~10 ms，行为不变。不需要可删掉该文件。
 
@@ -45,9 +47,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 脚本会：
 
-1. 需要时用 cargo 构建 `ffr.exe`（或复用已有二进制/已安装副本），
-2. 安装到 `%LOCALAPPDATA%\Programs\ffr\ffr.exe` 并把该目录加进用户 PATH，
-3. 把 `ff` MCP 服务器注册进 Claude Desktop 的 `claude_desktop_config.json`、Codex 的 `~/.codex/config.toml`（由 `install_helper.py` 按 TOML 顶层表扫描并就地替换，随后用 `tomllib` 重新解析校验）以及 CC Switch 的 `mcp_servers` 表（`enabled_codex = 1`；默认必须成功，缺少数据库/Python/`enabled_codex` 列都会报错，仅 `-SkipCcSwitch` 可显式跳过）。已有文件先备份为 `*.bak-<时间戳>`；已有的 `[mcp_servers.ff]` 表就地更新；其它 MCP 服务器和 CC Switch 行不动。
+1. 需要时用 `cargo build --locked --release` 构建 `ffr.exe`，或复用已有二进制/已安装副本（两者都会运行 `--version` 校验：退出码 0 且输出 `ff <版本>`），
+2. 安装到 `%LOCALAPPDATA%\Programs\ffr\ffr.exe`（复制后校验 SHA-256）并把该目录加进用户 PATH，
+3. 把 `ff` MCP 服务器注册进 Claude Desktop 的 `claude_desktop_config.json`、Codex 的 `~/.codex/config.toml`（由 `install_helper.py` 按 TOML 顶层表扫描并就地替换，随后用 `tomllib` 重新解析校验）以及 CC Switch 的 `mcp_servers` 表（`enabled_codex = 1`；默认必须成功，缺少数据库/Python/`enabled_codex` 列都会报错，仅 `-SkipCcSwitch` 可显式跳过）。已有文件先备份为 `*.bak-<时间戳>`（重名时加唯一后缀）；已有的 `[mcp_servers.ff]` 表就地更新（保留额外键、子表和注释）；其它 MCP 服务器和 CC Switch 行不动。
 
 Codex / CC Switch 步骤需要 Python 3.11+（含 `sqlite3` 与 `tomllib`）。
 
@@ -62,13 +64,13 @@ Codex / CC Switch 步骤需要 Python 3.11+（含 `sqlite3` 与 `tomllib`）。
 ```text
 请在本机（Windows）部署 ffr MCP 服务器：
 1. 如果已有 ffr 仓库就进入该目录；没有就问我本地路径（或自行 clone）。
-2. 如未构建：cargo build --release --target x86_64-pc-windows-msvc
+2. 如未构建：cargo build --locked --release --target x86_64-pc-windows-msvc
    （若找不到 cargo，安装 Rust（https://rustup.rs）和 VS Build Tools）。
 3. 运行：powershell -ExecutionPolicy Bypass -File .\install.ps1
    它会装到 %LOCALAPPDATA%\Programs\ffr\ffr.exe、加入 PATH，并把 "ff" 服务器合并进
    Claude Desktop 的 claude_desktop_config.json、~\.codex\config.toml 以及 CC Switch 的
    mcp_servers 表（已有配置先备份；已有的 [mcp_servers.ff] 块会更新为新路径；不要删除或改动其它 MCP 服务器）。
-4. 验证安装输出显示 "ffr 3.3-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
+4. 验证安装输出显示 "ff 3.3-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
    并且配置里出现 mcpServers.ff / [mcp_servers.ff]，command 指向 …\ffr.exe、args 为 ["mcp"]
    （CC Switch 中 ff 也已对 Codex 启用）。
 5. 完成后提醒我完全退出并重启 Claude Desktop / Codex / CC Switch，然后确认 ff MCP 已连接且有 36 个工具
@@ -155,53 +157,59 @@ ffr tools
 | `big` | 树上最大的文件（可加 `hours` 只看近期）。 |
 | `recent` | 最近 N 小时 / 某日期以来修改的文件。 |
 | `find` | 按名字 glob / 大小 / 年龄找文件或目录；`detail` 返回 stat 行。 |
-| `grep` | 文件内容正则/字面量搜索 → `path:line:text`。`ignore_case`、`files_only`、`max`、`binary`（字节偏移+可读片段）、`max_file_size_mb`（默认 64；必须为 0=不限或不超过 256 MiB 的有限值，非有限/超 256 直接报错；>32 MB 文本按行流式，>32 MB 二进制+正则在有限上限内整文件扫描；二进制+正则不支持不限模式；读取有上限并复核实际字节数；不使用 mmap）。 |
-| `read` | 按行读文件：`head` / `tail`（大文件 seek 尾读）/ `start`+`lines` / `all`；`number` 加行号。 |
-| `index` | 一次扫描写入 SQLite 快照（`db`）；`exclude` 按目录名 glob 剪枝（可重复）。 |
+| `grep` | 文件内容正则/字面量搜索 → `path:line:text`。`ignore_case`、`files_only`、`max`、`binary`（字节偏移+可读片段）、`max_file_size_mb`（默认 64；必须为 0=不限或不超过 256 MiB 的有限值，非有限/超 256 直接报错；>32 MB 文本按行流式，>32 MB 二进制+正则在有限上限内整文件扫描；二进制+正则不支持不限模式；读取有上限并复核实际字节数；不使用 mmap；单行 >4 MiB 截断并加标记、计入统计；拒绝设备/管道路径；结果直接流式输出，去重集合有上限）。 |
+| `read` | 按行读文件：`head` / `tail`（大文件在有界窗口内反向扫描）/ `start`+`lines` / `all`；`number` 加行号。单行 >4 MiB 截断并加标记；拒绝负数选择器和设备/管道路径。 |
+| `index` | 一次扫描写入 SQLite 快照（`db`）；`exclude` 按目录名 glob 剪枝（可重复）。拒绝覆盖已存在的非索引文件；在唯一临时库中构建（失败/取消时清理）后原子替换。 |
 | `diff` | 对比两个索引快照：新增/删除/变大/变小。 |
-| `query` | 对索引执行只读 SQL。表：`entries(path, kind, size, mtime)`、`meta(k, v)`。 |
+| `query` | 对索引执行只读 SQL。表：`entries(path, kind, size, mtime)`、`meta(k, v)`。`timeout` 秒（默认 30，1..86400，经 SQLite progress handler 可取消）；单元格 >1 MiB、输出约 >64 MiB、limit >100000 会截断并标记；无 `-wal` 的 WAL 索引以 `immutable=1` 打开，不生成附属文件。 |
 | `watch` | Windows：`ReadDirectoryChangesW` 监听 N 秒，列出变大的文件。 |
-| `usn` | Windows（管理员）：读 NTFS USN 变更日志并还原完整路径。 |
+| `usn` | Windows（管理员）：读 NTFS USN 变更日志并还原完整路径。有界（10 万条记录 / 50 万 MFT 路径 / 30 秒）；EOF 视为正常结束；`--since` 先解析再打开卷。 |
 
 ### 主机侧操作（22）
 
 | 工具 | 说明 |
 |---|---|
 | `run` | 在主机运行进程并回传 stdout/stderr/退出码。`shell` none\|sh\|bash\|cmd\|ps\|pwsh、`cwd`、`timeout`（Windows 下杀整棵进程树）、`stdin`（字符串）/ `stdin_file`、`env`（`KEY=VALUE`）、`max_bytes` 每流、`elevate`（UAC）、`json`。 |
-| `write` | 写/追加/打补丁。内容：`text` 或 `stdin_file`；`append`、`mkdirs`。补丁：`old` + `new`（+ `all`），**字节级**（二进制安全）。`dry_run`。 |
+| `write` | 写/追加/打补丁。内容：`text` 或 `stdin_file`；`append`、`mkdirs`。补丁：`old` + `new`（+ `all`），**字节级**（二进制安全），必须提供 `new`（`new=""` 删除匹配文本）并拒绝空 `old`；非追加写入经临时文件原子替换。`dry_run`。 |
 | `cp` | 复制文件/目录：`paths=[SRC..., DST]`、`recursive`、`dry_run`。拒绝把目录复制进自身。 |
 | `mv` | 移动/改名：`paths=[SRC..., DST]`。目标已存在默认拒绝（`force=true` 才覆盖）；仅真实跨卷错误才回退 copy+delete。`dry_run`。 |
-| `rm` | 删除文件/目录：`recursive`、`trash`（进回收站）、`dry_run`。 |
+| `rm` | 删除文件/目录：`recursive`、`trash`（进回收站，仅固定卷且回收站可用时成功，否则报错）、`dry_run`。 |
 | `mkdir` | 建目录：`parents`、`dry_run`。 |
 | `touch` | 创建空文件或更新修改时间。 |
 | `reg` | 读注册表：如 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`；`value`、`max`。 |
-| `eventlog` | 读 Windows 事件日志：`log`、`max`、`level`、`event_id`、`since`、`messages`。 |
+| `eventlog` | 读 Windows 事件日志：`log`、`max`（1..10000；默认 50）、`level`、`event_id`、`since`、`messages`；可取消。 |
 | `svc` | 列出服务（name/state/start/pid/display；`filter`、`state`、`running`）或启动项（`startup`）。 |
 | `net` | 带归属进程的 TCP 监听+连接（IPv4 与 IPv6；`listen`、`pid`）。 |
 | `sysinfo` | 主机概况：主机名、CPU、内存、磁盘、屏幕尺寸、uptime、pid、是否提权。 |
 | `handles` | 哪个进程占用着文件/目录（Restart Manager）。 |
 | `windows` | 顶层窗口：hwnd、pid、进程、标题、类名、可见性、矩形；`all`、`filter`。 |
 | `clip` | 读剪贴板文本，或设置（`set`、`set_file`）。 |
-| `screen` | 截全屏存 PNG（`out`，默认 `%TEMP%\ff-screen-<ts>.png`）。 |
+| `screen` | 截全屏存 PNG（`out`，默认 `%TEMP%\ff-screen-<ns>.png`，唯一纳秒时间戳）。 |
 | `schedule` | 名字为 `ff-<name>` 的 Windows 计划任务：`list` / `add`（`at`、`cmd`、`daily`、`date`）/ `del`。 |
 | `open` | 用默认程序打开文件、目录或 URL（ShellExecute）。 |
-| `fetch` | 经主机 curl 发 HTTP(S) 请求（`out`、`timeout`、`header`）。仅 `http://`/`https://`，协议受限，最多 10 次重定向。 |
-| `job` | 后台任务：`start`（`cmd`、`name`、`cwd`、`shell`）、`list`、`logs`（流式；`tail`、`err`）、`stop`（核验进程创建时间，防 PID 复用）、`clean`。日志在 `%TEMP%\ffjobs`。 |
+| `fetch` | 经主机 curl 发 HTTP(S) 请求（`out`、`timeout`、`header`）。仅 `http://`/`https://`，协议受限，最多 10 次重定向；curl 带 `-q`，忽略 `~/.curlrc` / `_curlrc`。 |
+| `job` | 后台任务：`start`（`cmd`、`name`、`cwd`、`shell`）、`list`、`logs`（流式；`tail`、`err`）、`stop`（核验每个 PID 的进程创建时间以防复用，并杀掉经核验的后代进程树）、`clean`。日志在 `%TEMP%\ffjobs`。 |
 | `batch` | 一次往返执行多个工具调用：`calls=[{tool, args}, ...]` → `{"results": [{tool, ok, code, text}, ...]}`。 |
-| `restart` | 按名字（如 `notepad`、`claude`、`codex`）或 `pid` 杀掉全部匹配进程（有系统关键进程护栏），`wait` 秒（默认 2）后按原始命令行重新拉起主实例；MSIX/Store 打包应用走 `explorer.exe shell:AppsFolder\<AUMID>` 激活。`relaunch=false` 只杀；`dry_run` 预演。 |
+| `restart` | 按名字（如 `notepad`、`claude`、`codex`）或 `pid` 杀掉全部匹配进程（有系统关键进程护栏，含 PID 4 / `IsProcessCritical`），`wait` 秒（默认 2）后按原始命令行重新拉起主实例；MSIX/Store 打包应用走 `explorer.exe shell:AppsFolder\<AUMID>` 激活。重新拉起使用经核验的绝对 exe 路径（`lpApplicationName`，不按当前目录搜索）。`relaunch=false` 只杀；`dry_run` 预演。 |
 
 ## 安全与行为说明
 
 - 主机侧工具以**你的用户权限执行、无确认提示** —— 和你在终端里跑的脚本一样。对 `rm`、`mv`、`write` 请自觉谨慎。
 - `rm` 默认永久删除（`trash=true` 进回收站）；`mv` 不静默覆盖（需 `force`）。
 - `watch --seconds`、`--budget`、`restart --wait` 有范围校验（有限值 0..86400 / 0..3600）。
+- `write` 补丁模式必须提供 `new`（`new=""` 删除匹配文本）并拒绝空 `old`；除 `append` 外的写入先写临时文件再原子替换。`rm --trash` 对非固定卷或回收站不可用的情况直接报错。
+- `--state` 文件带魔数（`ff-state-v1`）并原子写入；`du`/`big`/`recent`/`find`/`report` 拒绝显式指向目录或已存在非 state 文件的路径。`find --limit` 有界（0..100000）。`read`、`ls`、`grep` 拒绝设备/管道路径（`\\.\...`、`//./...`、DOS 保留名）。
+- `read` 与 `grep` 单行上限 4 MiB（加标记/计入统计），拒绝负数选择器；大文件 `read --tail` 在有界窗口内反向扫描而不整文件加载，`grep` 直接流式输出结果行不堆积。
+- `query` 带超时（`--timeout`，默认 30 秒，1..86400），经 SQLite progress handler 可取消；单元格 ≤1 MiB、总输出约 64 MiB、`limit` ≤100000，截断会报告（JSON 的 `truncated` + stderr 提示）。没有 `-wal` 的只读 WAL 库以 `immutable=1` 打开，不生成 `-wal`/`-shm` 附属文件。
+- `index` 拒绝覆盖已存在的非索引文件，在唯一临时库中构建（失败/取消时清理）；带 `db` 的读取与 `query`/`diff`/`job logs`/`usn`/`eventlog` 都响应取消。`run --max-bytes` 为 1..64 MiB（拒绝 0）；`--elevate` 把 argv/env/cwd 直接传给 `ffr __elevrun` helper（不经 cmd.exe 二次解析）。`job stop` 杀掉经创建时间核验的后代进程树。
+- `restart` 用同一句柄读取映像名与创建时间，校验关键进程（含 PID 4），重新拉起时直接使用经核验的绝对 exe 路径。`fetch` 带 `-q`（忽略 `~/.curlrc`）；`usn` 有界（10 万条 / 50 万路径 / 30 秒，EOF 为成功）；`eventlog max` 为 1..10000；`screen` 默认文件名使用唯一纳秒时间戳；发布二进制未签名（核对 CI SHA-256 或自行构建）。
 - **MCP 模式下 `write stdin=true` 与 `run stdin="-"` 会被拒绝** —— 主机 stdin 就是 JSON-RPC 通道。（CLI 下两者可用。）
 - 对承载当前 MCP 会话的应用执行 `restart`（例如 `claude`）会断开该会话的连接；重启已先排程，所以 `wait` 秒后应用会自己回来。
 - `run --elevate` 会触发 UAC 弹窗；不带它时一切按调用者的完整性级别运行。
 - MCP stdio 限制：请求行 ≤ 1 MiB、结果文本 ≤ 2 MiB（附截断标记）、`batch` ≤ 32 个调用（共享 2 MiB 预算）、`tools/call` 并发 ≤ 8；`notifications/cancelled` 可中止运行中的 `watch`/`run`。
 - `grep` 不使用 mmap（流式/直接读取），日志被其它进程轮转或截断时不会触发 `EXCEPTION_IN_PAGE_ERROR` 拖垮服务器。
 - `run` 与 `fetch`（stdout 与 `out=FILE` 两种模式）的子进程都放进配置了 `KILL_ON_JOB_CLOSE` 的 Job Object；fetch 的 curl 在取消时被终止（Job 分配失败时回退为直接按 PID 终止）；关闭 MCP stdin 会取消在途工具并最多等待 1 秒，随后直接退出（Job 句柄关闭即杀掉子进程树），卡住的工具不会无限阻塞关停，也不会留下孤儿子进程。
-- `install.ps1` 不对 TOML 做正则替换：`install_helper.py` 跳过字符串/注释识别真正的顶层表，只替换 `[mcp_servers.ff]` 表，重解析并比对其它配置未变后原子写入。默认缺少 CC Switch 数据库、Python 3.11+ 或 `enabled_codex` 列会失败；只有 `-SkipCcSwitch` 明确跳过。
+- `install.ps1` 会校验每个复用的/安装的二进制（`--version` 退出码 0 且输出 `ff <版本>`），复制后比对 SHA-256；备份名加唯一后缀；PATH 插入做大小写/引号规范化并限制长度；校验 Claude JSON 结构与 Python 探测（3.11+、`tomllib`、`sqlite3`、`py -3` 候选）。不对 TOML 做正则替换：`install_helper.py` 跳过字符串/注释识别真正的顶层表，只就地更新 `[mcp_servers.ff]` 表（保留额外键、子表和注释），重解析并比对其它配置未变后原子写入。默认缺少 CC Switch 数据库、Python 3.11+ 或 `enabled_codex` 列会失败；只有 `-SkipCcSwitch` 明确跳过。
 
 ## 测试
 
@@ -209,7 +217,7 @@ ffr tools
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-84 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、转义工具名的批量预算、异步 `watch`、`watch`/`run`/`fetch` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程或挂起的 `fetch`（stdout 与 `out=FILE` 两种模式）、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块、不限模式与超大/非有限上限拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛与 CC Switch 写入/默认失败校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。需要 Windows 桌面会话，不需要管理员。
+114 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、转义工具名的批量预算、异步 `watch`、`watch`/`run`/`fetch` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程或挂起的 `fetch`（stdout 与 `out=FILE` 两种模式）、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块、不限模式与超大/非有限上限拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛与 CC Switch 写入/默认失败校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。第 7 轮回归还覆盖 state 文件拒绝/魔数 + 暂停续扫、write 缺 `--new` 与原子替换、超长行/tail 边界和负数选择器、设备路径拒绝、`run` max_bytes=0 与提权 helper 直传 argv/env/cwd、eventlog max 边界、index 拒绝非索引、WAL 附属文件规避、query 超时/取值上限/limit 截断、fetch `-q` 忽略 `.curlrc`、MCP 取消失控 query 与 `run` 子进程树、job 后代树终止、restart 关键进程拒绝、grep >32 MB 二进制字面量 `-i`、glob 字符类，以及安装器保留 Codex 额外键与拒绝无效 exe。需要 Windows 桌面会话，不需要管理员。
 
 ## 关键词 / Topics
 

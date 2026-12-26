@@ -109,7 +109,10 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
         "curl".to_string()
     };
     let mut c = Command::new(&curl);
-    c.arg("-sS")
+    // -q must be first: do not read the user's curlrc (which could add
+    // unexpected options/proxy/output directives to host fetches).
+    c.arg("-q")
+        .arg("-sS")
         .arg("-L")
         .arg("--proto")
         .arg("=http,https")

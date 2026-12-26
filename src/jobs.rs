@@ -88,18 +88,13 @@ fn pid_alive(pid: u32, created: Option<u64>) -> bool {
     }
     #[cfg(windows)]
     {
+        // Refuse to report/kill a PID when the recorded creation time is missing:
+        // without it a reused PID could be mistaken for the job.
+        let Some(want) = created.filter(|c| *c != 0) else {
+            return false;
+        };
         match win_proc_info(pid) {
-            Some((ct, code)) => {
-                if code != 259
-                /*STILL_ACTIVE*/
-                {
-                    return false;
-                }
-                match created {
-                    Some(c) if c != 0 && ct != c => false, // PID was reused by another process
-                    _ => true,
-                }
-            }
+            Some((ct, code)) => code == 259 /*STILL_ACTIVE*/ && ct == want,
             None => false,
         }
     }
@@ -110,6 +105,51 @@ fn pid_alive(pid: u32, created: Option<u64>) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn snapshot_procs() -> Vec<(u32, u32, u64)> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snap: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snap: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(0x2 /*TH32CS_SNAPPROCESS*/, 0);
+        if snap.is_null() || snap == (-1isize as *mut c_void) {
+            return out;
+        }
+        let mut e: ProcessEntry32W = std::mem::zeroed();
+        e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                let c = proc_creation(e.th32_process_id);
+                out.push((e.th32_process_id, e.th32_parent_process_id, c));
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
 fn kill_pid(pid: u32, created: Option<u64>) -> bool {
     #[cfg(unix)]
     {
@@ -117,10 +157,17 @@ fn kill_pid(pid: u32, created: Option<u64>) -> bool {
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        unsafe { kill(pid as i32, 15) == 0 }
+        unsafe {
+            // job start creates a new process group; signal the whole group first.
+            if kill(-(pid as i32), 15) == 0 {
+                return true;
+            }
+            kill(pid as i32, 15) == 0
+        }
     }
     #[cfg(windows)]
     {
+        use std::collections::{HashMap, VecDeque};
         use std::ffi::c_void;
         #[link(name = "kernel32")]
         extern "system" {
@@ -134,6 +181,9 @@ fn kill_pid(pid: u32, created: Option<u64>) -> bool {
             ) -> i32;
             fn CloseHandle(h: *mut c_void) -> i32;
         }
+        let Some(c) = created.filter(|c| *c != 0) else {
+            return false;
+        };
         unsafe {
             // one handle: verify creation time then terminate — avoids PID-reuse races (TOCTOU)
             let h = win_open(
@@ -143,21 +193,60 @@ fn kill_pid(pid: u32, created: Option<u64>) -> bool {
             if h.is_null() {
                 return false;
             }
-            if let Some(c) = created {
-                if c != 0 {
-                    let mut ct = [0u32; 2];
-                    let mut et = [0u32; 2];
-                    let mut kt = [0u32; 2];
-                    let mut ut = [0u32; 2];
-                    let ok = GetProcessTimes(h, &mut ct, &mut et, &mut kt, &mut ut);
-                    let cur = ((ct[1] as u64) << 32) | ct[0] as u64;
-                    if ok != 0 && cur != c {
-                        CloseHandle(h);
-                        return false;
+            let mut ct = [0u32; 2];
+            let mut et = [0u32; 2];
+            let mut kt = [0u32; 2];
+            let mut ut = [0u32; 2];
+            let ok = GetProcessTimes(h, &mut ct, &mut et, &mut kt, &mut ut);
+            let cur = ((ct[1] as u64) << 32) | ct[0] as u64;
+            if ok == 0 || cur != c {
+                // Never skip the creation-time check when GetProcessTimes fails.
+                CloseHandle(h);
+                return false;
+            }
+            // Snapshot the process tree and open/verify every descendant handle
+            // before killing the root, so children cannot be missed or PID-reused.
+            let procs = snapshot_procs();
+            let mut children: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
+            for (cp, pp, cc) in &procs {
+                children.entry(*pp).or_default().push((*cp, *cc));
+            }
+            let mut queue: VecDeque<u32> = VecDeque::new();
+            queue.push_back(pid);
+            let mut desc: Vec<(*mut c_void, u32)> = Vec::new();
+            let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            seen.insert(pid);
+            while let Some(cur_pid) = queue.pop_front() {
+                if let Some(kids) = children.get(&cur_pid) {
+                    for &(kp, kc) in kids {
+                        if !seen.insert(kp) {
+                            continue;
+                        }
+                        queue.push_back(kp);
+                        let kh = win_open(kp, 0x0001 /*TERMINATE*/ | 0x1000);
+                        if kh.is_null() {
+                            continue;
+                        }
+                        let mut kct = [0u32; 2];
+                        let mut ket = [0u32; 2];
+                        let mut kkt = [0u32; 2];
+                        let mut kut = [0u32; 2];
+                        let gok = GetProcessTimes(kh, &mut kct, &mut ket, &mut kkt, &mut kut);
+                        let kcur = ((kct[1] as u64) << 32) | kct[0] as u64;
+                        if gok == 0 || kc == 0 || kcur != kc {
+                            CloseHandle(kh);
+                            continue;
+                        }
+                        desc.push((kh, kp));
                     }
                 }
             }
+            // Terminate root first (stops new children), then every verified descendant.
             let ok = TerminateProcess(h, 1);
+            for (kh, _) in &desc {
+                TerminateProcess(*kh, 1);
+                CloseHandle(*kh);
+            }
             CloseHandle(h);
             ok != 0
         }
@@ -469,6 +558,9 @@ fn job_logs(a: &Args, cx: &mut Ctx) -> CmdResult {
     let mut last: u8 = b'\n';
     let mut any = false;
     loop {
+        if crate::mcp::cancel_requested() {
+            break;
+        }
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {

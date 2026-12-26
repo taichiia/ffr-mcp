@@ -32,6 +32,68 @@ pub fn abspath_str(p: &str) -> String {
     py_abspath(p).to_string_lossy().into_owned()
 }
 
+/// True for Win32 device/pipe namespaces and DOS reserved device names
+/// (CON, NUL, COM1, ...). Opening these as regular files can block forever
+/// (named pipes/devices) or talk to hardware, so file tools reject them.
+pub fn is_device_or_pipe_path(p: &str) -> bool {
+    let s = p.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("\\\\.\\") || low.starts_with("//./") {
+        return true;
+    }
+    if low.starts_with("\\\\?\\") || low.starts_with("//?/") {
+        let rest = &low[4..];
+        if rest.starts_with("globalroot")
+            || rest.starts_with("pipe\\")
+            || rest.starts_with("mailslot\\")
+        {
+            return true;
+        }
+    }
+    let norm = s.replace('/', "\\");
+    for comp in norm.split('\\') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            continue;
+        }
+        if comp.len() == 2 && comp.as_bytes()[0].is_ascii_alphabetic() && comp.as_bytes()[1] == b':'
+        {
+            continue;
+        }
+        let base = comp.split(':').next().unwrap_or(comp);
+        let stem = base
+            .split('.')
+            .next()
+            .unwrap_or(base)
+            .trim_end_matches(' ')
+            .to_ascii_lowercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" | "clock$"
+        ) || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+        if reserved {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn reject_device_path(cmd: &str, p: &str) -> Result<(), String> {
+    if is_device_or_pipe_path(p) {
+        Err(format!(
+            "ff {}: refusing device/pipe path '{}'; use a regular file or directory",
+            cmd, p
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn dirname_str(p: &str) -> String {
     if p.is_empty() {
         return String::new();
@@ -121,8 +183,9 @@ pub fn classify_entry(e: &fs::DirEntry) -> Option<char> {
 }
 
 /// Python walk(root, want="f") order: stack DFS, dirs pushed in readdir order, LIFO.
-pub fn walk_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+/// Visits files with a callback so callers do not have to materialize the
+/// complete file list in memory; the callback returns false to stop early.
+pub fn walk_files_visit<F: FnMut(&Path) -> bool>(root: &Path, mut visit: F) -> bool {
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         let rd = match fs::read_dir(&d) {
@@ -136,12 +199,13 @@ pub fn walk_files(root: &Path) -> Vec<PathBuf> {
             };
             match classify_entry(&e) {
                 Some('d') => stack.push(e.path()),
-                Some(_) => out.push(e.path()),
+                Some(_) if !visit(&e.path()) => return false,
+                Some(_) => {}
                 None => {}
             }
         }
     }
-    out
+    true
 }
 
 pub struct DirQueue {
@@ -212,16 +276,54 @@ pub fn state_auto_path(cmd: &str, root: &str) -> String {
     p.to_string_lossy().into_owned()
 }
 
-pub fn resolve_state(a: &Args, cmd: &str, root: &str) -> String {
+const STATE_MAGIC: &str = "ff-state-v1";
+
+fn state_has_magic(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|o| o.get("ff_state"))
+        .and_then(|x| x.as_str())
+        == Some(STATE_MAGIC)
+}
+
+fn path_is_state_file(path: &str) -> bool {
+    let Ok(data) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&data) else {
+        return false;
+    };
+    state_has_magic(&v)
+}
+
+pub fn resolve_state(a: &Args, cmd: &str, root: &str) -> Result<String, String> {
     match a.opt_str("state") {
-        Some(s) if !s.is_empty() => abspath_str(&s),
-        _ => state_auto_path(cmd, root),
+        Some(s) if !s.is_empty() => {
+            let p = abspath_str(&s);
+            let path = Path::new(&p);
+            if path.is_dir() {
+                return Err(format!(
+                    "ff: --state must name a file, not a directory: {}",
+                    p
+                ));
+            }
+            if path.exists() && !path_is_state_file(&p) {
+                return Err(format!(
+                    "ff: refusing to overwrite or delete non-state file via --state: {}",
+                    p
+                ));
+            }
+            Ok(p)
+        }
+        _ => Ok(state_auto_path(cmd, root)),
     }
 }
 
 pub fn load_state(path: &str, cmd: &str, root: &str) -> Option<Value> {
     let data = fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&data).ok()?;
+    if !state_has_magic(&v) {
+        return None;
+    }
     let o = v.as_object()?;
     if o.get("v").and_then(|x| x.as_i64()) != Some(2) {
         return None;
@@ -236,26 +338,36 @@ pub fn load_state(path: &str, cmd: &str, root: &str) -> Option<Value> {
 }
 
 pub fn save_state(path: &str, st: &Value) -> bool {
-    let tmp = format!("{}.tmp", path);
-    let body = py_json(st);
-    if fs::write(&tmp, body.as_bytes()).is_err() {
-        eprintln!("ff: could not save state {}", path);
+    let p = Path::new(path);
+    if p.exists() && !path_is_state_file(path) {
+        eprintln!("ff: refusing to overwrite non-state file {}", path);
         return false;
     }
-    if fs::rename(&tmp, path).is_ok() {
-        return true;
+    let mut stv = st.clone();
+    if let Value::Object(m) = &mut stv {
+        m.insert("ff_state".into(), Value::String(STATE_MAGIC.into()));
     }
-    // Windows: rename fails when the destination exists
-    let _ = fs::remove_file(path);
-    if fs::rename(&tmp, path).is_ok() {
-        return true;
+    let body = py_json(&stv);
+    if let Err(e) = crate::util::atomic_write(p, body.as_bytes()) {
+        eprintln!("ff: could not save state {}: {}", path, e);
+        return false;
     }
-    eprintln!("ff: could not save state {}", path);
-    false
+    true
 }
 
 pub fn drop_state(path: &str) {
-    let _ = fs::remove_file(path);
+    let p = Path::new(path);
+    if !p.exists() {
+        return;
+    }
+    if path_is_state_file(path) {
+        let _ = fs::remove_file(p);
+    } else {
+        eprintln!(
+            "ff: refusing to delete non-state file while clearing checkpoint state: {}",
+            path
+        );
+    }
 }
 
 // --------------------------------------------------------------------------- //
@@ -296,11 +408,24 @@ impl Glob {
                         r.push_str("\\[");
                     } else {
                         let mut stuff: String = chars[i + 1..j].iter().collect();
-                        if stuff.starts_with('!') {
-                            stuff = format!("^{}", &stuff[1..]);
+                        let neg = stuff.starts_with('!') || stuff.starts_with('^');
+                        if neg {
+                            stuff = stuff[1..].to_string();
+                        }
+                        let mut cls = String::new();
+                        if neg {
+                            cls.push('^');
+                        }
+                        for ch in stuff.chars() {
+                            match ch {
+                                '\\' => cls.push_str("\\\\"),
+                                '[' => cls.push_str("\\["),
+                                '^' if cls.is_empty() => cls.push_str("\\^"),
+                                _ => cls.push(ch),
+                            }
                         }
                         r.push('[');
-                        r.push_str(&stuff);
+                        r.push_str(&cls);
                         r.push(']');
                         i = j;
                     }

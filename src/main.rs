@@ -251,6 +251,12 @@ fn spec_for(cmd: &str) -> Option<Spec> {
         "query" => {
             pos = vec![p("db", PosKind::One), p("sql", PosKind::One)];
             o.push(opt_d(&["--limit"], "limit", Kind::Int, Val::Int(1000)));
+            o.push(opt_d(
+                &["--timeout"],
+                "timeout",
+                Kind::Float,
+                Val::Float(30.0),
+            ));
             fmt_opts(&mut o);
         }
         "watch" => {
@@ -763,6 +769,9 @@ fn main() {
     }
     if argv[0] == "__relaunch" {
         exit(winhost::relaunch_helper(&argv[1..]));
+    }
+    if argv[0] == "__elevrun" {
+        exit(run::elev_helper(&argv[1..]));
     }
     let cmd = argv[0].as_str();
     let wants_help = argv[1..].iter().any(|x| x == "-h" || x == "--help");
