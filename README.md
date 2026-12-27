@@ -9,6 +9,8 @@
 
 **Fast file search + 36 native Windows host tools over MCP — running on the host, outside the agent sandbox, in one ~4 MB Rust exe with ~10 ms startup and zero runtime.**
 
+**Fast by design:** ~10 ms cold start, no shell spawn per call, streaming `grep`, single-pass `report`, SQLite snapshots — up to 230× faster than PowerShell on common Windows tasks.
+
 `ffr-mcp` is a stdio MCP server and CLI for Claude Desktop, Claude Code, Codex and any MCP-capable client. Your MCP client launches it as a host process, giving the agent a direct link outside its sandbox to real files, processes and Windows APIs. Search files (`grep`, `find`, `report`, SQLite `index`/`query`/`diff`) and act on the host (`run`, registry, services, Event Log, TCP ports, windows, clipboard, screenshots, jobs, app restart) from one native Win32 binary. No Python, Node or Electron runtime.
 
 ![ffr-mcp terminal demo — real ffr output for --version, grep, report, query and run](docs/demo.gif)

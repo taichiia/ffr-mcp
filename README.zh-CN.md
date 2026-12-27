@@ -9,6 +9,8 @@
 
 **快速文件搜索 + 36 个原生 Windows 主机工具，通过 MCP 暴露 —— 直接在宿主机（Agent 沙箱之外）运行，单个 ~4 MB Rust exe，~10 ms 启动，零运行时依赖。**
 
+**性能速览：** ~10 ms 冷启动、无逐次 shell 启动开销、流式 `grep`、单遍 `report`、SQLite 快照 —— 常见 Windows 任务最高比 PowerShell 快 230×。
+
 `ffr-mcp` 是面向 Claude Desktop、Claude Code、Codex 以及所有支持 MCP 的客户端的 stdio MCP 服务器 + CLI。它由 MCP 客户端作为宿主机进程启动，为 Agent 提供一条沙箱之外、通往真实文件/进程/Windows API 的直连通道。一个原生 Win32 可执行文件即可搜索文件（`grep`、`find`、`report`、SQLite `index`/`query`/`diff`）并在主机上操作（`run`、注册表、服务、事件日志、TCP 端口、窗口、剪贴板、截图、后台任务、重启应用）。不需要 Python、Node 或 Electron 运行时。
 
 ![ffr-mcp 终端演示 —— --version、grep、report、query、run 的真实输出](docs/demo.gif)
