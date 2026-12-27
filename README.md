@@ -11,6 +11,8 @@
 
 **Fast by design:** ~10 ms cold start, no shell spawn per call, streaming `grep`, single-pass `report`, SQLite snapshots — faster than the Windows native tool in 41 of 42 benchmark tasks, up to 181× (`systeminfo`) and 9–34× faster than PowerShell equivalents.
 
+![ffr 3.3.1 vs Windows native tools — hero chart: 41/42 tasks ≥ native, up to 181× (systeminfo), selected speed-ups](docs/benchmark-hero.png)
+
 `ffr-mcp` is a stdio MCP server and CLI for Claude Desktop, Claude Code, Codex and any MCP-capable client. Your MCP client launches it as a host process, giving the agent a direct link outside its sandbox to real files, processes and Windows APIs. Search files (`grep`, `find`, `report`, SQLite `index`/`query`/`diff`) and act on the host (`run`, registry, services, Event Log, TCP ports, windows, clipboard, screenshots, jobs, app restart) from one native Win32 binary. No Python, Node or Electron runtime.
 
 ![ffr-mcp terminal demo — real ffr output for --version, grep, report, query and run](docs/demo.gif)
