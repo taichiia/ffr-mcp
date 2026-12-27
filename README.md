@@ -148,7 +148,7 @@ Deploy the ffr MCP server on this Windows machine.
    into Claude Desktop's claude_desktop_config.json, ~\.codex\config.toml and CC Switch's mcp_servers
    table (existing configs are backed up first; an existing [mcp_servers.ff] block is updated to the
    new path; do not remove or modify other MCP servers).
-4. Verify the install output shows "ff 3.3-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
+4. Verify the install output shows "ff 3.3.1-rust" (run: & "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version),
    and that the configs contain mcpServers.ff / [mcp_servers.ff] with command ...\ffr.exe, args ["mcp"]
    (and CC Switch shows ff enabled for Codex).
 5. When done, tell me to fully quit and restart Claude Desktop / Codex / CC Switch, then confirm the ff

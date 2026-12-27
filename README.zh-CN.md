@@ -147,7 +147,7 @@ Codex / CC Switch 步骤需要 Python 3.11+（含 `sqlite3` 与 `tomllib`）。
    它会装到 %LOCALAPPDATA%\Programs\ffr\ffr.exe、加入 PATH，并把 "ff" 服务器合并进
    Claude Desktop 的 claude_desktop_config.json、~\.codex\config.toml 以及 CC Switch 的
    mcp_servers 表（已有配置先备份；已有的 [mcp_servers.ff] 块会更新为新路径；不要删除或改动其它 MCP 服务器）。
-4. 验证安装输出显示 "ff 3.3-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
+4. 验证安装输出显示 "ff 3.3.1-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
    并且配置里出现 mcpServers.ff / [mcp_servers.ff]，command 指向 …\ffr.exe、args 为 ["mcp"]
    （CC Switch 中 ff 也已对 Codex 启用）。
 5. 完成后提醒我完全退出并重启 Claude Desktop / Codex / CC Switch，然后确认 ff MCP 已连接且有 36 个工具

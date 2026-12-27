@@ -37,7 +37,7 @@ use std::process::exit;
 
 use util::{Args, CmdResult, Ctx, Val};
 
-pub const VERSION: &str = "3.3-rust";
+pub const VERSION: &str = "3.3.1-rust";
 
 // --------------------------------------------------------------------------- //
 // CLI spec + fast parser (mirrors ff.py's _SPECS / _parse_cli)

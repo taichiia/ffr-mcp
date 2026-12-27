@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — performance pass (grep, tree walks, host queries, startup)
+## 3.3.1 — 2026-12-27 (performance pass: grep, tree walks, host queries, startup)
 
 Measured on the development laptop (Ryzen 9 8940HX, Windows 11): paired, interleaved old-vs-new CLI runs on the same synthetic tree, median of 15 trials; output-equality checked for deterministic commands (and diffed field-by-field on Linux fixtures). Only the MCP server itself was not timed separately — the same code paths back both modes.
 
