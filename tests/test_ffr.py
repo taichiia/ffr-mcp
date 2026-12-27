@@ -6,6 +6,7 @@ unless an ffr.exe is on PATH]
 Build first (cargo build --release --target x86_64-pc-windows-msvc) and pass
 the resulting exe path.
 """
+import hashlib
 import json
 import os
 import queue
@@ -49,8 +50,8 @@ def run_cli_file(args, timeout=30):
 
 
 class Mcp:
-    def __init__(self):
-        self.p = subprocess.Popen([EXE, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def __init__(self, env=None):
+        self.p = subprocess.Popen([EXE, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         self.q = queue.Queue()
         self.rid = 0
         self.pending = []
@@ -145,6 +146,10 @@ class Mcp:
             self.p.kill()
         except Exception:
             pass
+        try:
+            self.p.wait(timeout=5)
+        except Exception:
+            pass
 
 
 
@@ -210,6 +215,10 @@ def start_hang_http():
 
 
 def main():
+    # Keep background update checks away from the real network / user state in tests.
+    os.environ["FFR_NO_UPDATE_CHECK"] = "1"
+    os.environ["FFR_UPDATE_STATE"] = os.path.join(TMP, "_update_state_default.json")
+    os.environ.pop("FFR_UPDATE_BASE_URL", None)
     # ---------- basic ----------
     rc, out, err = run_cli(["--version"])
     check("version", rc == 0 and out.strip().startswith(b"ff 3."), out)
@@ -222,8 +231,8 @@ def main():
     r = m.req("tools/list")
     tools = r["result"]["tools"]
     names = [t["name"] for t in tools]
-    check("mcp tools count 36", len(tools) == 36, len(tools))
-    check("mcp has restart", "restart" in names and "batch" in names and "write" in names)
+    check("mcp tools count 37", len(tools) == 37, len(tools))
+    check("mcp has restart", "restart" in names and "batch" in names and "write" in names and "update" in names)
 
     # write stdin=true must be rejected quickly, not hang the server
     t0 = time.time()
@@ -1219,6 +1228,178 @@ def main():
     except Exception:
         msvc_ok = False
     check("mcp svc full=true returns config fields", msvc_ok, text[:200])
+
+    # ---------- update: manifest check / apply / checksum / sigstore gating ----------
+    import http.server
+    upd_srv = os.path.join(TMP, "upd_srv")
+    os.makedirs(upd_srv, exist_ok=True)
+    upd_dummy = b"FFR-UPDATE-TEST-BINARY-" + b"x" * 512
+    upd_sha = hashlib.sha256(upd_dummy).hexdigest()
+    open(os.path.join(upd_srv, "ffr.exe"), "wb").write(upd_dummy)
+    open(os.path.join(upd_srv, "ffr.exe.sigstore.json"), "w", encoding="utf-8").write("{}")
+
+    def write_upd_manifest(version="99.0.0", sha=None, sigstore=None):
+        exe_j = {"name": "ffr.exe", "size": len(upd_dummy), "sha256": sha or upd_sha}
+        if sigstore:
+            exe_j["sigstore"] = sigstore
+        open(os.path.join(upd_srv, "latest.json"), "w", encoding="utf-8").write(json.dumps({
+            "schema": 1, "version": version, "tag": "v" + version,
+            "published_at": "2026-12-28T00:00:00Z", "exe": exe_j}))
+    write_upd_manifest()
+
+    class _UpdHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=upd_srv, **k)
+        def log_message(self, *a):
+            pass
+    usrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _UpdHandler)
+    threading.Thread(target=usrv.serve_forever, daemon=True).start()
+    ubase = "http://127.0.0.1:%d/" % usrv.server_address[1]
+    orig_exe = open(EXE, "rb").read()
+    upd_round = [0]
+
+    def fresh_upd_exe():
+        upd_round[0] += 1
+        d = os.path.join(TMP, "upd_run_%d" % upd_round[0])
+        os.makedirs(d, exist_ok=True)
+        dst = os.path.join(d, "ffr.exe")
+        shutil.copyfile(EXE, dst)
+        return dst, d
+
+    def upd_env(state_name, bg=False, **kw):
+        e = dict(os.environ)
+        if bg:
+            e.pop("FFR_NO_UPDATE_CHECK", None)
+        e["FFR_UPDATE_BASE_URL"] = ubase
+        e["FFR_UPDATE_STATE"] = os.path.join(TMP, state_name + ".json")
+        e.update(kw)
+        return e
+
+    def urun(exe, args, env, timeout=40):
+        p = subprocess.run([exe] + args, capture_output=True, timeout=timeout, env=env)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+    def ujson(out):
+        try:
+            return json.loads(out)
+        except Exception:
+            return {}
+
+    try:
+        exe1, dir1 = fresh_upd_exe()
+        env1 = upd_env("upd_state_main")
+        rc, out, err = urun(exe1, ["update", "--status", "--json"], env1)
+        s0 = ujson(out)
+        check("update status initial",
+              rc == 0 and s0.get("current_version") == "3.4.0-rust" and s0.get("auto_update") is False
+              and s0.get("state_file") == env1["FFR_UPDATE_STATE"], (rc, out[:200], err[:160]))
+        rc, out, err = urun(exe1, ["update", "--auto", "on", "--json"], env1)
+        rc2, out2, _ = urun(exe1, ["update", "--status", "--json"], env1)
+        s1 = ujson(out2)
+        rc3, _, _ = urun(exe1, ["update", "--auto", "off", "--json"], env1)
+        rc4, out4, _ = urun(exe1, ["update", "--status", "--json"], env1)
+        check("update auto on/off persists",
+              rc == 0 and rc2 == 0 and s1.get("auto_update") is True and rc3 == 0 and rc4 == 0
+              and ujson(out4).get("auto_update") is False, (rc, out, out2, out4))
+        rc, out, err = urun(exe1, ["update", "--check", "--json"], env1)
+        cj = ujson(out)
+        check("update check reports newer manifest",
+              rc == 0 and cj.get("update_available") is True and cj.get("latest_version") == "99.0.0"
+              and cj.get("sha256") == upd_sha and open(exe1, "rb").read() == orig_exe,
+              (rc, out[:200], err[:160]))
+        rc, out, err = urun(exe1, ["update", "--json"], env1)
+        aj = ujson(out)
+        baks = [f for f in os.listdir(dir1) if ".bak-" in f]
+        replaced = open(exe1, "rb").read() == upd_dummy
+        restored = bool(baks) and open(os.path.join(dir1, baks[0]), "rb").read() == orig_exe
+        check("update apply replaces exe and keeps verified backup",
+              rc == 0 and aj.get("updated") is True and aj.get("sha256") == upd_sha and replaced and restored,
+              (rc, out[:240], err[:180], baks))
+
+        write_upd_manifest(version="3.4.0")
+        exe2, dir2 = fresh_upd_exe()
+        env2 = upd_env("upd_state_same")
+        rc, out, err = urun(exe2, ["update", "--json"], env2)
+        sj = ujson(out)
+        check("update up-to-date is a no-op",
+              rc == 0 and sj.get("up_to_date") is True and sj.get("updated") is False
+              and open(exe2, "rb").read() == orig_exe, (rc, out[:200], err[:160]))
+        rc, out, err = urun(exe2, ["update", "--force", "--json"], env2)
+        fj = ujson(out)
+        check("update --force reinstalls",
+              rc == 0 and fj.get("updated") is True and open(exe2, "rb").read() == upd_dummy,
+              (rc, out[:200], err[:160]))
+
+        write_upd_manifest(version="99.0.0", sha="0" * 64)
+        exe3, dir3 = fresh_upd_exe()
+        rc, out, err = urun(exe3, ["update", "--json"], upd_env("upd_state_badsha"))
+        check("update rejects sha256 mismatch",
+              rc != 0 and "SHA-256 mismatch" in err and open(exe3, "rb").read() == orig_exe,
+              (rc, err[:200]))
+
+        nopath = os.path.join(TMP, "upd_nopath")
+        os.makedirs(nopath, exist_ok=True)
+        write_upd_manifest(version="99.0.0")
+        exe4, dir4 = fresh_upd_exe()
+        rc, out, err = urun(exe4, ["update", "--sigstore", "--json"], upd_env("upd_state_sig1", PATH=nopath))
+        check("update --sigstore requires bundle in manifest",
+              rc != 0 and "no Sigstore bundle" in err and open(exe4, "rb").read() == orig_exe,
+              (rc, err[:200]))
+        write_upd_manifest(version="99.0.0", sigstore="ffr.exe.sigstore.json")
+        exe5, dir5 = fresh_upd_exe()
+        rc, out, err = urun(exe5, ["update", "--sigstore", "--json"], upd_env("upd_state_sig2", PATH=nopath))
+        check("update --sigstore fails when cosign missing",
+              rc != 0 and "cosign was not found" in err and open(exe5, "rb").read() == orig_exe,
+              (rc, err[:200]))
+        rc, out, err = urun(exe5, ["update", "--json"], upd_env("upd_state_sig3", PATH=nopath))
+        sj = ujson(out)
+        check("update without cosign records skipped sigstore",
+              rc == 0 and sj.get("updated") is True and "skipped" in str(sj.get("sigstore", ""))
+              and open(exe5, "rb").read() == upd_dummy, (rc, out[:240], err[:160]))
+
+        write_upd_manifest(version="99.0.0")
+        menv = upd_env("upd_state_mcp")
+        m = Mcp(env=menv)
+        m.init("2025-03-26")
+        text, is_err = m.tool("update", {"action": "check", "json": True}, timeout=20)
+        uj = ujson(text)
+        text2, is_err2 = m.tool("update", {"action": "status", "json": True}, timeout=10)
+        uj2 = ujson(text2)
+        text3, is_err3 = m.tool("update", {"action": "auto", "auto": True, "json": True}, timeout=10)
+        uj3 = ujson(text3)
+        m.close()
+        check("mcp update tool check/status/auto",
+              (not is_err) and uj.get("update_available") is True and (not is_err2)
+              and uj2.get("latest_version") == "99.0.0" and (not is_err3) and uj3.get("auto_update") is True,
+              (text[:160], text2[:160], text3[:160]))
+
+        benv = upd_env("upd_state_bg", bg=True)
+        mb = Mcp(env=benv)
+        mb.init("2025-03-26")
+        bg_ok = False
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if os.path.exists(benv["FFR_UPDATE_STATE"]):
+                try:
+                    bj = json.load(open(benv["FFR_UPDATE_STATE"], encoding="utf-8"))
+                    if bj.get("last_check", 0) > 0 and (bj.get("latest") or {}).get("version") == "99.0.0":
+                        bg_ok = True
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.2)
+        time.sleep(0.3)
+        mb.close()
+        try:
+            berr = mb.p.stderr.read().decode("utf-8", "replace")
+        except Exception:
+            berr = ""
+        check("mcp background update check writes cache and notice",
+              bg_ok and "update available" in berr and open(EXE, "rb").read() == orig_exe,
+              (bg_ok, berr[:200]))
+    finally:
+        usrv.shutdown()
+        usrv.server_close()
 
     # ---------- FFI smoke ----------
     rc, out, err = run_cli(["sysinfo", "--json"])

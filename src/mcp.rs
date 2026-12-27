@@ -668,6 +668,54 @@ fn conv_restart(d: &Value) -> Result<Args, String> {
     Ok(a)
 }
 
+fn conv_update(d: &Value) -> Result<Args, String> {
+    let d = d.as_object().cloned().unwrap_or_default();
+    let mut a = Args::new("update");
+    let action = match d.get("action") {
+        None | Some(Value::Null) => "apply".to_string(),
+        Some(v) => py_str_elem(v),
+    };
+    match action.as_str() {
+        "check" => a.put_bool("check", true),
+        "apply" => {}
+        "status" => a.put_bool("status", true),
+        "auto" => {
+            let enable = match d.get("auto") {
+                None | Some(Value::Null) => true,
+                Some(v) => truthy(v),
+            };
+            a.put_str("auto", if enable { "on" } else { "off" });
+        }
+        other => {
+            return Err(format!(
+                "unknown action '{}' (expected check, apply, status or auto)",
+                other
+            ))
+        }
+    }
+    if let Some(v) = d.get("sigstore") {
+        if !v.is_null() && truthy(v) {
+            a.put_bool("sigstore", true);
+        }
+    }
+    if let Some(v) = d.get("force") {
+        if !v.is_null() && truthy(v) {
+            a.put_bool("force", true);
+        }
+    }
+    if let Some(v) = d.get("json") {
+        if !v.is_null() && truthy(v) {
+            a.put_bool("json", true);
+        }
+    }
+    if let Some(v) = d.get("timeout") {
+        if !v.is_null() {
+            a.put("timeout", Val::Float(jfloat(v)?));
+        }
+    }
+    Ok(a)
+}
+
 fn conv_fn(name: &str) -> Option<fn(&Value) -> Result<Args, String>> {
     Some(match name {
         "ls" => conv_ls,
@@ -685,6 +733,7 @@ fn conv_fn(name: &str) -> Option<fn(&Value) -> Result<Args, String>> {
         "watch" => conv_watch,
         "usn" => conv_usn,
         "restart" => conv_restart,
+        "update" => conv_update,
         _ => return None,
     })
 }
@@ -958,7 +1007,7 @@ fn handle(msg: &Value) -> Option<Value> {
                 ),
                 (
                     "instructions",
-                    Value::String("Fast file-system helper. Prefer report for a one-pass overview; use index+diff for snapshots and change tracking; pass budget+state for very large trees. Host-side tools act outside the Claude sandbox: run (execute a process and capture output), write/cp/mv/rm/mkdir/touch, reg, eventlog, svc, net, sysinfo, handles, windows, clip, screen, schedule, open, fetch, job (background), batch (several calls in one round trip), restart (kill+relaunch a host app by name, e.g. claude/codex).".into()),
+                    Value::String("Fast file-system helper. Prefer report for a one-pass overview; use index+diff for snapshots and change tracking; pass budget+state for very large trees. Host-side tools act outside the Claude sandbox: run (execute a process and capture output), write/cp/mv/rm/mkdir/touch, reg, eventlog, svc, net, sysinfo, handles, windows, clip, screen, schedule, open, fetch, job (background), batch (several calls in one round trip), restart (kill+relaunch a host app by name, e.g. claude/codex), update (check/apply a signed ffr self-update).".into()),
                 ),
             ]);
             Some(result(req_id, res))
@@ -1084,6 +1133,8 @@ fn read_line_limited(
 }
 
 pub fn run_mcp_server() -> i32 {
+    // Detached, delayed update check: never blocks startup or tool calls.
+    crate::update::start_background_check();
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let inflight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =

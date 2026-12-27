@@ -23,6 +23,7 @@ mod read;
 mod recent;
 mod report;
 mod run;
+mod update;
 mod usn;
 mod util;
 mod watch;
@@ -37,7 +38,7 @@ use std::process::exit;
 
 use util::{Args, CmdResult, Ctx, Val};
 
-pub const VERSION: &str = "3.3.1-rust";
+pub const VERSION: &str = "3.4.0-rust";
 
 // --------------------------------------------------------------------------- //
 // CLI spec + fast parser (mirrors ff.py's _SPECS / _parse_cli)
@@ -445,6 +446,22 @@ fn spec_for(cmd: &str) -> Option<Spec> {
             o.push(flag(&["--dry-run"]));
             o.push(flag(&["--json"]));
         }
+        "update" => {
+            pos = vec![];
+            o.push(flag(&["--check"]));
+            o.push(flag(&["--status"]));
+            o.push(opt(&["--auto"], "auto", Kind::Choice(&["on", "off"])));
+            o.push(flag(&["--force"]));
+            o.push(flag(&["--sigstore", "--require-sigstore"]));
+            o.push(opt(&["--base"], "base", Kind::Str));
+            o.push(opt_d(
+                &["--timeout"],
+                "timeout",
+                Kind::Float,
+                Val::Float(15.0),
+            ));
+            fmt_opts(&mut o);
+        }
         "call" => {
             pos = vec![p("tool", PosKind::One), p("args_json", PosKind::Opt)];
         }
@@ -718,6 +735,7 @@ pub fn dispatch(cmd: &str, a: &Args, cx: &mut Ctx) -> CmdResult {
         "fetch" => misc::cmd_fetch(a, cx),
         "job" => jobs::cmd_job(a, cx),
         "restart" => winhost::cmd_restart(a, cx),
+        "update" => update::cmd_update(a, cx),
         "call" => mcp::cmd_call(a, cx),
         "tools" => mcp::cmd_tools(a, cx),
         other => Err(format!("ff: unknown command: {}", other)),
@@ -743,7 +761,7 @@ fn print_help(cmd: &str) {
         println!("usage: ff <command> [options]");
         println!("commands:");
         println!("  ls stat du report big recent find grep read index diff query watch usn mcp call tools");
-        println!("  run write cp mv rm mkdir touch reg eventlog svc net sysinfo handles windows clip screen schedule open fetch job restart");
+        println!("  run write cp mv rm mkdir touch reg eventlog svc net sysinfo handles windows clip screen schedule open fetch job restart update");
         println!("run `ff <command> --help` for details");
     }
 }
@@ -781,7 +799,7 @@ fn main() {
             print_help(cmd);
             exit(0);
         }
-        eprintln!("ff: error: invalid choice: '{}' (choose from 'ls', 'stat', 'du', 'report', 'big', 'recent', 'find', 'grep', 'read', 'index', 'diff', 'query', 'watch', 'usn', 'mcp', 'call', 'tools', 'run', 'write', 'cp', 'mv', 'rm', 'mkdir', 'touch', 'reg', 'eventlog', 'svc', 'net', 'sysinfo', 'handles', 'windows', 'clip', 'screen', 'schedule', 'open', 'fetch', 'job', 'restart')", cmd);
+        eprintln!("ff: error: invalid choice: '{}' (choose from 'ls', 'stat', 'du', 'report', 'big', 'recent', 'find', 'grep', 'read', 'index', 'diff', 'query', 'watch', 'usn', 'mcp', 'call', 'tools', 'run', 'write', 'cp', 'mv', 'rm', 'mkdir', 'touch', 'reg', 'eventlog', 'svc', 'net', 'sysinfo', 'handles', 'windows', 'clip', 'screen', 'schedule', 'open', 'fetch', 'job', 'restart', 'update')", cmd);
         exit(2);
     }
     if wants_help {

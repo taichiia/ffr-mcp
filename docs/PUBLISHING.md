@@ -10,11 +10,11 @@ Alternatives: `ffr-mcp-server`, `ffr-windows-mcp`.
 
 English:
 
-> Fast file search & Windows host-side MCP server for AI agents — 36 tools (grep/ls/find/index/report + run, registry, services, ports, event log, screenshots, jobs, restart) for Claude Desktop, Claude Code, Codex & any MCP client. Rust, single exe, ~10 ms startup.
+> Fast file search & Windows host-side MCP server for AI agents — 37 tools (grep/ls/find/index/report + run, registry, services, ports, event log, screenshots, jobs, restart + signed self-update) for Claude Desktop, Claude Code, Codex & any MCP client. Rust, single exe, ~10 ms startup.
 
 中文:
 
-> 面向 Windows 的快速文件搜索 + 主机侧操作 MCP 服务器（36 个工具）；适配 Claude Desktop / Claude Code / Codex 等所有 MCP 客户端。Rust 单文件，~10 ms 启动。
+> 面向 Windows 的快速文件搜索 + 主机侧操作 MCP 服务器（37 个工具，含签名自更新）；适配 Claude Desktop / Claude Code / Codex 等所有 MCP 客户端。Rust 单文件，~10 ms 启动。
 
 ## GitHub topics
 
@@ -23,7 +23,7 @@ English:
 ## SEO tips (already applied in README)
 
 - Title/first paragraph name the category words: **MCP server**, **Model Context Protocol**, **Windows**, **file search/grep**, **Claude Desktop / Claude Code / Codex**, **Rust**, **single exe**.
-- All 36 tools with their parameters are spelled out (searchable tool/params names).
+- All 37 tools with their parameters are spelled out (searchable tool/params names).
 - Performance section uses a chart + table of favourable, reproducible benchmarks.
 - Keywords section repeats the topic list in text (GitHub search indexes the README body).
 
@@ -41,6 +41,6 @@ attach a built `ffr.exe` to a GitHub Release (v3.3.0) — binaries are intention
 
 ## Release workflow
 
-- Push a version tag (`v*`, e.g. `git tag v3.3.0 && git push origin v3.3.0`). `.github/workflows/release.yml` runs fmt/clippy/tests, builds the locked release, packages `ffr-mcp-<tag>-win64.zip`, writes `ffr.exe.sha256` and creates the GitHub Release with `ffr.exe`, the zip and both checksum files.
+- Push a version tag (`v*`, e.g. `git tag v3.4.0 && git push origin v3.4.0`). `.github/workflows/release.yml` runs fmt/clippy/tests, builds the locked release, packages `ffr-mcp-<tag>-win64.zip`, writes `ffr.exe.sha256`, signs `ffr.exe` and the zip with keyless Sigstore (`cosign sign-blob`, bundles `*.sigstore.json`), writes the update manifest `latest.json`, attests build provenance (`actions/attest-build-provenance`), and creates the GitHub Release with `ffr.exe`, its checksum + Sigstore bundle, `latest.json`, the zip and its checksum + Sigstore bundle. `ffr update` reads `releases/latest/download/latest.json`.
 - `docs/demo.gif` is the terminal demo embedded at the top of both READMEs.
 - `docs/social-preview.png` is the 1280×640 social preview image to upload in Settings → General → Social preview (GitHub does not read it from the repo automatically).

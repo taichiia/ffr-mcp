@@ -7,13 +7,13 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
 
-**快速文件搜索 + 36 个原生 Windows 主机工具，通过 MCP 暴露 —— 直接在宿主机（Agent 沙箱之外）运行，单个 ~4 MB Rust exe，~10 ms 启动，零运行时依赖。**
+**快速文件搜索 + 37 个原生 Windows 主机工具，通过 MCP 暴露 —— 直接在宿主机（Agent 沙箱之外）运行，单个 ~4 MB Rust exe，~10 ms 启动，零运行时依赖。**
 
 **性能速览：** ~10 ms 冷启动、无逐次 shell 启动开销、流式 `grep`、单遍 `report`、SQLite 快照 —— 42 项基准中 41 项快于 Windows 原生工具，最高快 181×（`systeminfo`），较 PowerShell 基线快 9–34×。
 
 ![ffr 3.3.1 对比 Windows 原生工具 — 精选加速比：42 项中 41 项快于原生，最高 181×（systeminfo）](docs/benchmark-hero.zh-CN.png)
 
-`ffr-mcp` 是面向 Claude Desktop、Claude Code、Codex 以及所有支持 MCP 的客户端的 stdio MCP 服务器 + CLI。它由 MCP 客户端作为宿主机进程启动，为 Agent 提供一条沙箱之外、通往真实文件/进程/Windows API 的直连通道。一个原生 Win32 可执行文件即可搜索文件（`grep`、`find`、`report`、SQLite `index`/`query`/`diff`）并在主机上操作（`run`、注册表、服务、事件日志、TCP 端口、窗口、剪贴板、截图、后台任务、重启应用）。不需要 Python、Node 或 Electron 运行时。
+`ffr-mcp` 是面向 Claude Desktop、Claude Code、Codex 以及所有支持 MCP 的客户端的 stdio MCP 服务器 + CLI。它由 MCP 客户端作为宿主机进程启动，为 Agent 提供一条沙箱之外、通往真实文件/进程/Windows API 的直连通道。一个原生 Win32 可执行文件即可搜索文件（`grep`、`find`、`report`、SQLite `index`/`query`/`diff`）、在主机上操作（`run`、注册表、服务、事件日志、TCP 端口、窗口、剪贴板、截图、后台任务、重启应用），并可从带签名的 Release 自更新（`ffr update`，SHA-256 + 可选 Sigstore 校验）。不需要 Python、Node 或 Electron 运行时。
 
 ![ffr-mcp 终端演示 —— --version、grep、report、query、run 的真实输出](docs/demo.gif)
 
@@ -66,7 +66,7 @@
 
 - **真实主机文件与 Windows API**：在你的 Windows 账户权限范围内操作真实文件、目录与 ACL；查看进程、文件占用、服务、注册表、事件日志、TCP 端点、窗口、剪贴板与计划任务；截屏、重启应用。沙箱通常禁止的操作——截图、注册表、服务、事件日志、查看文件占用、结束/重拉应用——在这里都是普通工具调用。
 - **使用你的权限，而非 SYSTEM**：工具以你的用户令牌与完整性级别运行；Windows ACL 仍然生效；只有显式使用 `run --elevate` 才触发 UAC（`usn` 需要管理员会话），其余按当前完整性级别运行。
-- **明确的信任模型**：14 个文件/搜索工具以只读检查与索引为主（`index` 只写入你指定路径的快照库）；22 个主机侧工具可在你的权限下改变机器（执行命令、写/改文件、结束/重启进程、管理计划任务），且**无确认提示**——和你自己运行脚本是同一级信任。启用 `ff` 应视作安装一个本地自动化工具；内置护栏包括 `dry_run`、`trash` 回收站删除、原子写入、PID + 创建时间核验、拒绝关键进程、资源上限、超时与取消。
+- **明确的信任模型**：14 个文件/搜索工具以只读检查与索引为主（`index` 只写入你指定路径的快照库）；22 个主机侧工具可在你的权限下改变机器（执行命令、写/改文件、结束/重启进程、管理计划任务），`update` 则会用经过校验的 Release 替换 `ffr.exe` 本体 —— 全部**无确认提示**，和你自己运行脚本是同一级信任。启用 `ff` 应视作安装一个本地自动化工具；内置护栏包括 `dry_run`、`trash` 回收站删除、原子写入、PID + 创建时间核验、拒绝关键进程、资源上限、超时与取消。
 - **与沙箱 Agent 并存**：Claude Desktop、Claude Code、Codex 等 MCP 客户端在本地启动该服务器；Agent 保留自己的沙箱工具，只在需要真实主机能力或原生 Windows 高速操作时调用 `ff`。
 
 ## 真实使用场景
@@ -85,7 +85,7 @@
 
 - **快字优先**：~10 ms 启动、流式 `grep`、单遍 `report`、SQLite 快照（`index`/`query`/`diff`）、反向分块日志尾读、有界内存。见 [基准对比图](docs/benchmark.zh-CN.png)。
 - **真实主机直连（沙箱之外）**：由 MCP 客户端在宿主机启动；全程 Win32 API（ReadDirectoryChangesW、NTFS USN 日志、Restart Manager、事件日志、IP Helper、Shell）—— 不会每个文件起一次 PowerShell，也不需要 Python/Node 运行时。
-- **单文件，36 个类型化工具**：14 个只读文件/搜索工具 + 22 个主机侧工具（`run`、`write`、注册表、服务、TCP 端口表、事件日志、窗口、剪贴板、截图、计划任务、后台任务、重启应用）。
+- **单文件，37 个类型化工具**：14 个只读文件/搜索工具 + 22 个主机侧工具（`run`、`write`、注册表、服务、TCP 端口表、事件日志、窗口、剪贴板、截图、计划任务、后台任务、重启应用）+ `update`（带 SHA-256 与可选 Sigstore 校验的自更新）。
 - **为 Agent 设计**：TAB/JSON/JSONL/TSV 输出、稳定退出码、`batch`、可取消调用、2 MiB 结果上限、`--budget`/`--state` 断点续扫，以及 PID 复用安全的 job/restart 处理。
 
 ## 方案对比
@@ -112,7 +112,7 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 # -> target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-`--locked` 按 `Cargo.lock` 锁定依赖版本构建。发布二进制未做代码签名（没有签名证书）；请核对 CI 打印的 SHA-256（`ffr.exe.sha256`）或自行从源码构建。
+`--locked` 按 `Cargo.lock` 锁定依赖版本构建。发布二进制仍未做 Authenticode 签名（没有代码签名证书），Windows SmartScreen 仍可能提示；每个 Release 都提供 SHA-256 校验和、无密钥 Sigstore 签名包与 GitHub 构建来源证明（见下文 **自更新与 Sigstore 校验**），`ffr update` 会自动校验它们。
 
 `.cargo/config.toml` 给 8 个只有主机侧工具才用到的 DLL 加了 MSVC `/DELAYLOAD` 链接参数（`SHELL32`、`wevtapi`、`ADVAPI32`、`IPHLPAPI`、`USER32`、`RstrtMgr`、`GDI32`、`bcryptprimitives` + `delayimp.lib`）：首次调用才加载，进程启动从 ~17 ms 降到 ~10 ms，行为不变。不需要可删掉该文件。
 
@@ -149,16 +149,16 @@ Codex / CC Switch 步骤需要 Python 3.11+（含 `sqlite3` 与 `tomllib`）。
    它会装到 %LOCALAPPDATA%\Programs\ffr\ffr.exe、加入 PATH，并把 "ff" 服务器合并进
    Claude Desktop 的 claude_desktop_config.json、~\.codex\config.toml 以及 CC Switch 的
    mcp_servers 表（已有配置先备份；已有的 [mcp_servers.ff] 块会更新为新路径；不要删除或改动其它 MCP 服务器）。
-4. 验证安装输出显示 "ff 3.3.1-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
+4. 验证安装输出显示 "ff 3.4.0-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
    并且配置里出现 mcpServers.ff / [mcp_servers.ff]，command 指向 …\ffr.exe、args 为 ["mcp"]
    （CC Switch 中 ff 也已对 Codex 启用）。
-5. 完成后提醒我完全退出并重启 Claude Desktop / Codex / CC Switch，然后确认 ff MCP 已连接且有 36 个工具
+5. 完成后提醒我完全退出并重启 Claude Desktop / Codex / CC Switch，然后确认 ff MCP 已连接且有 37 个工具
    （随便 ls 一个目录即可验证）。
 ```
 
 ## 作为 MCP 服务器使用
 
-`ffr.exe mcp` 通过 stdio 说 MCP（换行分隔的 JSON-RPC 2.0）。`initialize` 在支持的协议版本中协商（`2026-07-28`、`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`；其它一律回 `2025-03-26`）。工具经 `tools/list` / `tools/call` 提供。stdin 每行上限 1 MiB（超长行返回 `-32600` 错误且服务器继续运行）；单次工具结果文本上限 2 MiB（超限截断并附明确截断标记）；`batch` 最多 32 个调用并共享同一 2 MiB 预算。`tools/call` 在工作线程执行（最多 8 个并发），所以 `ping` / `tools/list` 始终可响应；`notifications/cancelled` 会中止正在运行的 `watch`、`run` 或 `fetch`（fetch 在 stdout 与 `out=FILE` 两种模式下都会终止 curl）并抑制其响应。stdin EOF 时服务器会取消全部在途调用，最多等待 1 秒清理后退出（Job Object 配置 `KILL_ON_JOB_CLOSE`，子进程树随进程退出而被杀掉）。`batch` 的截断发生在各条目的 `text` 字段内，并附显式 `truncated` 布尔值（条目级与顶层）；尾部预留按剩余条目实际序列化长度计算，工具名中的控制字符替换为 `.` 并裁剪长度，因此批量响应始终是 2 MiB 内的合法 JSON。
+`ffr.exe mcp` 通过 stdio 说 MCP（换行分隔的 JSON-RPC 2.0）。`initialize` 在支持的协议版本中协商（`2026-07-28`、`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`；其它一律回 `2025-03-26`）。工具经 `tools/list` / `tools/call` 提供。stdin 每行上限 1 MiB（超长行返回 `-32600` 错误且服务器继续运行）；单次工具结果文本上限 2 MiB（超限截断并附明确截断标记）；`batch` 最多 32 个调用并共享同一 2 MiB 预算。`tools/call` 在工作线程执行（最多 8 个并发），所以 `ping` / `tools/list` 始终可响应；`notifications/cancelled` 会中止正在运行的 `watch`、`run` 或 `fetch`（fetch 在 stdout 与 `out=FILE` 两种模式下都会终止 curl）并抑制其响应。stdin EOF 时服务器会取消全部在途调用，最多等待 1 秒清理后退出（Job Object 配置 `KILL_ON_JOB_CLOSE`，子进程树随进程退出而被杀掉）。`batch` 的截断发生在各条目的 `text` 字段内，并附显式 `truncated` 布尔值（条目级与顶层）；尾部预留按剩余条目实际序列化长度计算，工具名中的控制字符替换为 `.` 并裁剪长度，因此批量响应始终是 2 MiB 内的合法 JSON。服务器启动时还会拉起一个独立的更新检查线程：先等待 4 秒，最多每 24 小时检查一次 Release 清单，缓存结果，并在发现新版本时向 stderr 输出一条提示；它绝不会阻塞初始化或工具调用（用 `FFR_NO_UPDATE_CHECK=1` 关闭）。
 
 Claude Desktop（`claude_desktop_config.json`）：
 
@@ -178,6 +178,35 @@ command = "ffr.exe"
 args = ["mcp"]
 ```
 
+## 自更新与 Sigstore 校验
+
+每个 Release 都会发布 `latest.json` 清单、无密钥 Sigstore 签名包（`ffr.exe.sigstore.json`、`ffr-mcp-<tag>-win64.zip.sigstore.json`）和 GitHub 构建来源证明。更新器内置于 `ffr.exe`（无独立更新服务、不引入额外依赖），且完全不进入 CLI 启动和工具热路径：
+
+```powershell
+ffr update --check      # 拉取 latest.json，显示当前/最新版本、大小、SHA-256、URL（不改动任何文件）
+ffr update              # 下载、校验大小 + SHA-256（有 cosign 时再验 Sigstore），替换 exe
+ffr update --sigstore   # 同上，但强制要求 cosign Sigstore 校验（缺少 cosign 或校验失败即中止）
+ffr update --status     # 查看缓存的更新状态和上次更新结果
+ffr update --auto on    # 开启自动更新（默认关闭）；--auto off 关闭
+ffr update --force      # 版本相同时强制重装
+```
+
+- **安全替换**：清单里的 exe 只接受纯文件名（basename），大小有界（≤64 MiB），在触碰现有二进制前校验大小 + SHA-256；旧二进制保留为 `ffr.exe.bak-<old-sha8>`，新文件先暂存到 exe 同目录再改名就位（失败自动回滚）。状态文件在 `%LOCALAPPDATA%\ffr\update.json`（可用 `FFR_UPDATE_STATE` 覆盖），带锁防止并发更新。Windows 下用 `%SystemRoot%\System32\curl.exe` 下载，自动读取 Windows 系统代理（或 `HTTPS_PROXY`/`ALL_PROXY` 环境变量），并带 `--ssl-no-revoke` 兼容受限网络（仍校验证书链）。
+- **Sigstore**：找到 `cosign`（`FFR_COSIGN` 或 `PATH`）时，`update` 会用本仓库 Release workflow 的身份（`https://github.com/taichiia/ffr-mcp/.github/workflows/release.yml@refs/tags/v*`）和 OIDC 签发者 `https://token.actions.githubusercontent.com` 验证下载 exe 的 `.sigstore.json` 签名包；`--sigstore` 把校验设为强制。没有 cosign 时仍会校验 SHA-256，结果记为 `skipped`。
+- **MCP `update` 工具**：`action` = `check` | `apply`（默认）| `status` | `auto`，另有 `sigstore`、`force`、`timeout`、`json`。后台线程的自动更新默认关闭（`ffr update --auto on` 或 `FFR_AUTO_UPDATE=1` 开启）；`FFR_NO_UPDATE_CHECK=1` 可关闭后台检查。`FFR_UPDATE_BASE_URL` 可指向镜像（必须是 `https://`，测试可用 `http://localhost`/`127.0.0.1`/`[::1]`）。更新会替换磁盘上的 exe，重启 MCP 客户端后生效。
+
+手动校验下载的 Release：
+
+```powershell
+cosign verify-blob --bundle ffr.exe.sigstore.json `
+  --certificate-identity-regexp '^https://github\.com/taichiia/ffr-mcp/\.github/workflows/release\.yml@refs/tags/v[0-9]' `
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' ffr.exe
+(Get-FileHash .\ffr.exe -Algorithm SHA256).Hash.ToLower() -eq ((Get-Content .\ffr.exe.sha256) -split '\s+')[0]
+gh attestation verify ffr.exe --repo taichiia/ffr-mcp
+```
+
+Release 二进制仍然没有 Authenticode 签名（没有代码签名证书），首次下载时 SmartScreen 仍可能提示；SHA-256 + Sigstore 把每个产物绑定到本仓库的 Release workflow。
+
 ## 命令行速查
 
 ```powershell
@@ -195,6 +224,8 @@ ffr run --shell cmd --timeout 30 -- "dir C:\"
 ffr job start -- python -m http.server 8000
 ffr restart notepad
 ffr call report '{"path":"D:\\data","budget":20}'
+ffr update --check
+ffr update
 ffr tools
 ```
 
@@ -224,9 +255,9 @@ v3.3.1 基准的代表性结果（上图 42 个场景；中位墙钟时间，Win
 | `find`（递归查找） | 14.3 ms | cmd dir /s 24.5 ms | **1.71×** |
 | `grep` 30 个日志文件 | 10.5 ms | findstr 15.6 ms | **1.49×** |
 
-进程启动约 10 ms（`--version`）—— 比无参数 `findstr`（本轮 15.4 ms）和 `cmd /c exit`（17.5 ms）都快。同一个图里还有 15k 文件 / 600 目录的规模树：`grep` 比 `findstr` 快 3.9–5.8×、`du` 比 `robocopy` 快 3.9×、`find` 比 `cmd dir /s` 快 4.9×、`report`/`big`/`recent` 比 PowerShell 快 26–34×。唯一慢于原生基线的是 `svc --full`（0.92×），因为它还会返回 `sc query state= all` 不提供的每服务 start/path/account 字段。
+进程启动约 10 ms（`--version`）—— 比无参数 `findstr`（本轮 15.4 ms）和 `cmd /c exit`（17.5 ms）都快。同一个图里还有 15k 文件 / 600 目录的规模树：`grep` 比 `findstr` 快 3.9–5.8×、`du` 比 `robocopy` 快 3.9×、`find` 比 `cmd dir /s` 快 4.9×、`report`/`big`/`recent` 比 PowerShell 快 26–34×。唯一慢于原生基线的是 `svc --full`（0.92×），因为它还会返回 `sc query state= all` 不提供的每服务 start/path/account 字段。以上基准测于 v3.3.1；v3.4.0 新增的自更新完全位于热路径之外（只在执行 `ffr update*` 或 MCP 服务器启动后的后台线程中运行），启动与工具耗时不变。
 
-## 工具一览（36 个）
+## 工具一览（37 个）
 
 ### 文件与搜索 —— 只读（14）
 
@@ -274,6 +305,12 @@ v3.3.1 基准的代表性结果（上图 42 个场景；中位墙钟时间，Win
 | `batch` | 一次往返执行多个工具调用：`calls=[{tool, args}, ...]` → `{"results": [{tool, ok, code, text}, ...]}`。 |
 | `restart` | 按名字（如 `notepad`、`claude`、`codex`）或 `pid` 杀掉全部匹配进程（有系统关键进程护栏，含 PID 4 / `IsProcessCritical`），`wait` 秒（默认 2）后按原始命令行重新拉起主实例；MSIX/Store 打包应用走 `explorer.exe shell:AppsFolder\<AUMID>` 激活。重新拉起使用经核验的绝对 exe 路径（`lpApplicationName`，不按当前目录搜索）。`relaunch=false` 只杀；`dry_run` 预演。 |
 
+### 自更新（1）
+
+| 工具 | 说明 |
+|---|---|
+| `update` | 从最新 GitHub Release 自更新。MCP：`action` = `check` / `apply`（默认）/ `status` / `auto`，另有 `sigstore`、`force`、`timeout`、`json`。CLI：`--check`、`--status`、`--auto on\|off`、`--force`、`--sigstore`（强制 cosign 校验）、`--base`（镜像；https 或测试用 localhost http）、`--timeout`、`--json`。经系统 curl 下载，校验大小 + SHA-256（有 cosign 时再验 Sigstore），旧 exe 备份为 `ffr.exe.bak-<sha8>`，状态存于 `%LOCALAPPDATA%\ffr\update.json`。详见 **自更新与 Sigstore 校验**。 |
+
 ## 安全与行为说明
 
 - 主机侧工具以**你的用户权限执行、无确认提示** —— 和你在终端里跑的脚本一样。对 `rm`、`mv`、`write` 请自觉谨慎。
@@ -284,7 +321,8 @@ v3.3.1 基准的代表性结果（上图 42 个场景；中位墙钟时间，Win
 - `read` 与 `grep` 单行上限 4 MiB（加标记/计入统计），拒绝负数选择器；大文件 `read --tail` 在有界窗口内反向扫描而不整文件加载，`grep` 直接流式输出结果行不堆积。
 - `query` 带超时（`--timeout`，默认 30 秒，1..86400），经 SQLite progress handler 可取消；单元格 ≤1 MiB、总输出约 64 MiB、`limit` ≤100000，截断会报告（JSON 的 `truncated` + stderr 提示）。没有 `-wal` 的只读 WAL 库以 `immutable=1` 打开，不生成 `-wal`/`-shm` 附属文件。
 - `index` 拒绝覆盖已存在的非索引文件，在唯一临时库中构建（失败/取消时清理）；带 `db` 的读取与 `query`/`diff`/`job logs`/`usn`/`eventlog` 都响应取消。`run --max-bytes` 为 1..64 MiB（拒绝 0）；`--elevate` 把 argv/env/cwd 直接传给 `ffr __elevrun` helper（不经 cmd.exe 二次解析）。`job stop` 杀掉经创建时间核验的后代进程树。
-- `restart` 用同一句柄读取映像名与创建时间，校验关键进程（含 PID 4），重新拉起时直接使用经核验的绝对 exe 路径。`fetch` 带 `-q`（忽略 `~/.curlrc`）；`usn` 有界（10 万条 / 50 万路径 / 30 秒，EOF 为成功）；`eventlog max` 为 1..10000；`screen` 默认文件名使用唯一纳秒时间戳；发布二进制未签名（核对 CI SHA-256 或自行构建）。
+- `restart` 用同一句柄读取映像名与创建时间，校验关键进程（含 PID 4），重新拉起时直接使用经核验的绝对 exe 路径。`fetch` 带 `-q`（忽略 `~/.curlrc`）；`usn` 有界（10 万条 / 50 万路径 / 30 秒，EOF 为成功）；`eventlog max` 为 1..10000；`screen` 默认文件名使用唯一纳秒时间戳；发布二进制未做 Authenticode 签名（请核对 CI SHA-256、Sigstore 签名包或自行构建）。
+- `update` 只从 `https://` 基址下载（测试可用 `http://localhost`/`127.0.0.1`/`[::1]`），替换二进制前校验清单中的 exe 文件名（纯 basename）、大小（1..64 MiB）与 SHA-256，保留 `ffr.exe.bak-<sha8>`；未显式开启（`--auto on` / `FFR_AUTO_UPDATE=1`）时绝不自动应用。后台检查最多每 24 小时一次，可用 `FFR_NO_UPDATE_CHECK=1` 关闭。清单/二进制通过宿主 `curl.exe` 下载；Sigstore 校验依赖外部 `cosign`（`--sigstore` 在缺失时直接失败）。
 - **MCP 模式下 `write stdin=true` 与 `run stdin="-"` 会被拒绝** —— 主机 stdin 就是 JSON-RPC 通道。（CLI 下两者可用。）
 - 对承载当前 MCP 会话的应用执行 `restart`（例如 `claude`）会断开该会话的连接；重启已先排程，所以 `wait` 秒后应用会自己回来。
 - `run --elevate` 会触发 UAC 弹窗；不带它时一切按调用者的完整性级别运行。
@@ -299,7 +337,7 @@ v3.3.1 基准的代表性结果（上图 42 个场景；中位墙钟时间，Win
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-125 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、转义工具名的批量预算、异步 `watch`、`watch`/`run`/`fetch` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程或挂起的 `fetch`（stdout 与 `out=FILE` 两种模式）、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块、不限模式与超大/非有限上限拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛与 CC Switch 写入/默认失败校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。第 7 轮回归还覆盖 state 文件拒绝/魔数 + 暂停续扫、write 缺 `--new` 与原子替换、超长行/tail 边界和负数选择器、设备路径拒绝、`run` max_bytes=0 与提权 helper 直传 argv/env/cwd、eventlog max 边界、index 拒绝非索引、WAL 附属文件规避、query 超时/取值上限/limit 截断、fetch `-q` 忽略 `.curlrc`、MCP 取消失控 query 与 `run` 子进程树、job 后代树终止、restart 关键进程拒绝、grep >32 MB 二进制字面量 `-i`、glob 字符类，以及安装器保留 Codex 额外键与拒绝无效 exe。性能优化回归还覆盖 `grep -i` 字面量跨块边界与大小写混合、多文件并行池（`--files-only`、`--max`、无匹配）、`find --limit` 截断、`du` 并行目录汇总，以及 `svc` 默认与 `--full`（CLI 与 MCP）。需要 Windows 桌面会话，不需要管理员。
+137 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、转义工具名的批量预算、异步 `watch`、`watch`/`run`/`fetch` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程或挂起的 `fetch`（stdout 与 `out=FILE` 两种模式）、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块、不限模式与超大/非有限上限拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛与 CC Switch 写入/默认失败校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。第 7 轮回归还覆盖 state 文件拒绝/魔数 + 暂停续扫、write 缺 `--new` 与原子替换、超长行/tail 边界和负数选择器、设备路径拒绝、`run` max_bytes=0 与提权 helper 直传 argv/env/cwd、eventlog max 边界、index 拒绝非索引、WAL 附属文件规避、query 超时/取值上限/limit 截断、fetch `-q` 忽略 `.curlrc`、MCP 取消失控 query 与 `run` 子进程树、job 后代树终止、restart 关键进程拒绝、grep >32 MB 二进制字面量 `-i`、glob 字符类，以及安装器保留 Codex 额外键与拒绝无效 exe。性能优化回归还覆盖 `grep -i` 字面量跨块边界与大小写混合、多文件并行池（`--files-only`、`--max`、无匹配）、`find --limit` 截断、`du` 并行目录汇总，以及 `svc` 默认与 `--full`（CLI 与 MCP）。自更新回归覆盖 `update --status`/`--auto on|off`、清单 check、apply（备份+替换）、已是最新时的无操作与 `--force`、SHA-256 不匹配中止、`--sigstore` 门槛（缺少签名包 / 缺少 cosign）、MCP `update` 工具以及后台检查线程。需要 Windows 桌面会话，不需要管理员。
 
 ## 关键词 / Topics
 
