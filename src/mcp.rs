@@ -41,6 +41,13 @@ pub fn current_cancel() -> Option<Arc<AtomicBool>> {
     CANCEL_FLAG.with(|c| c.borrow().clone())
 }
 
+/// Adopt a cancel token on a helper thread. Thread-locals are not inherited, so
+/// workers spawned by a tool call must call this with `current_cancel()` to make
+/// `cancel_requested()` (and nested parallelism) work inside them.
+pub fn set_current_cancel(token: Option<Arc<AtomicBool>>) {
+    CANCEL_FLAG.with(|c| *c.borrow_mut() = token);
+}
+
 /// Writer that retains at most `cap` bytes but counts everything written.
 struct CappedBuf {
     buf: Vec<u8>,

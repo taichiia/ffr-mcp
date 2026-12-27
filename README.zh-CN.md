@@ -53,10 +53,10 @@
 
 - **启动快、无 shell 开销**：原生 Rust/Win32，~10 ms 冷启动；没有解释器/运行时启动，也不会每个文件操作都起一次 PowerShell。相比用 PowerShell 完成同样的文件任务，每次调用少几百毫秒到数秒开销。
 - **实测速度**：`sysinfo` 比 PowerShell 快 230×，大日志 `read --tail` 快 41×，`svc --filter` / `eventlog --messages` 快 19–23×，22 MB 文件不区分大小写正则 `grep` 比 `findstr` 快 12.5×（完整图表与基线说明见下文 **性能亮点**；测试机 Ryzen 9 8940HX，收益因负载而异）。
-- **流式、单遍、有界**：`grep` 边扫描边输出（不堆积结果、不使用 mmap），并受 `max_file_size_mb` 限制（默认 64 MiB；二进制+正则不支持不限模式）；`report` 一次遍历替代五次扫描；大文件 `read --tail` 在有界窗口内反向扫描；超长行截断并加标记。
+- **流式、单遍、有界**：`grep` 串行路径边扫描边输出；并行路径只缓冲有界的有序批次（整批 ≤16 MiB、单文件上限 8 MiB，超限自动回退串行流式），不使用 mmap，并受 `max_file_size_mb` 限制（默认 64 MiB；二进制+正则不支持不限模式）；`report` 一次遍历替代五次扫描；大文件 `read --tail` 在有界窗口内反向扫描；超长行截断并加标记。
 - **索引一次、查询即得**：SQLite `index` 快照让重复的 `du --db`、`big --db`、`recent --db`、`find --db` 与 SQL `query` 即时完成；`diff` 直接比较两份快照，不重扫目录。
 - **对 Agent 调用循环高效**：`batch` 一次 MCP 往返最多打包 32 个工具调用；默认紧凑 TAB 输出，支持 `--json`/`--jsonl`/`--tsv`/`--fields` 控制 token 开销；结果超过 2 MiB 截断并带明确标记；`report` 一次 stat 给出多项结论；查询超时与 `notifications/cancelled` 可中止失控任务。
-- **超大目录保持有界**：`--budget`/`--state` 断点续扫；遍历时周期性检查取消；`grep`/`read` 流式处理不堆积内存。
+- **超大目录保持有界**：`--budget`/`--state` 断点续扫；遍历时周期性检查取消；`grep`/`read` 流式或有界批处理，不堆积内存。
 
 ## 主机访问与权限（沙箱之外）
 
@@ -234,7 +234,7 @@ ffr tools
 | `big` | 树上最大的文件（可加 `hours` 只看近期）。 |
 | `recent` | 最近 N 小时 / 某日期以来修改的文件。 |
 | `find` | 按名字 glob / 大小 / 年龄找文件或目录；`detail` 返回 stat 行。 |
-| `grep` | 文件内容正则/字面量搜索 → `path:line:text`。`ignore_case`、`files_only`、`max`、`binary`（字节偏移+可读片段）、`max_file_size_mb`（默认 64；必须为 0=不限或不超过 256 MiB 的有限值，非有限/超 256 直接报错；>32 MB 文本按行流式，>32 MB 二进制+正则在有限上限内整文件扫描；二进制+正则不支持不限模式；读取有上限并复核实际字节数；不使用 mmap；单行 >4 MiB 截断并加标记、计入统计；拒绝设备/管道路径；结果直接流式输出，去重集合有上限）。 |
+| `grep` | 文件内容正则/字面量搜索 → `path:line:text`。`ignore_case`、`files_only`、`max`、`binary`（字节偏移+可读片段）、`max_file_size_mb`（默认 64；必须为 0=不限或不超过 256 MiB 的有限值，非有限/超 256 直接报错；>32 MB 文本按行流式，>32 MB 二进制+正则在有限上限内整文件扫描；二进制+正则不支持不限模式；读取有上限并复核实际字节数；不使用 mmap；单行 >4 MiB 截断并加标记、计入统计；拒绝设备/管道路径；串行路径结果直接流式输出，并行池只在内存中保留有界有序批次（16 MiB）；去重集合有上限）。 |
 | `read` | 按行读文件：`head` / `tail`（大文件在有界窗口内反向扫描）/ `start`+`lines` / `all`；`number` 加行号。单行 >4 MiB 截断并加标记；拒绝负数选择器和设备/管道路径。 |
 | `index` | 一次扫描写入 SQLite 快照（`db`）；`exclude` 按目录名 glob 剪枝（可重复）。拒绝覆盖已存在的非索引文件；在唯一临时库中构建（失败/取消时清理）后原子替换。 |
 | `diff` | 对比两个索引快照：新增/删除/变大/变小。 |
@@ -255,7 +255,7 @@ ffr tools
 | `touch` | 创建空文件或更新修改时间。 |
 | `reg` | 读注册表：如 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`；`value`、`max`。 |
 | `eventlog` | 读 Windows 事件日志：`log`、`max`（1..10000；默认 50）、`level`、`event_id`、`since`、`messages`；可取消。 |
-| `svc` | 列出服务（name/state/start/pid/display；`filter`、`state`、`running`）或启动项（`startup`）。 |
+| `svc` | 列出服务（name/state/pid/display；`filter`、`state`、`running`、`json`）或启动项（`startup`）。`full`：追加 start/path/account（每服务多一次配置查询）。 |
 | `net` | 带归属进程的 TCP 监听+连接（IPv4 与 IPv6；`listen`、`pid`）。 |
 | `sysinfo` | 主机概况：主机名、CPU、内存、磁盘、屏幕尺寸、uptime、pid、是否提权。 |
 | `handles` | 哪个进程占用着文件/目录（Restart Manager）。 |
@@ -294,7 +294,7 @@ ffr tools
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-114 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、转义工具名的批量预算、异步 `watch`、`watch`/`run`/`fetch` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程或挂起的 `fetch`（stdout 与 `out=FILE` 两种模式）、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块、不限模式与超大/非有限上限拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛与 CC Switch 写入/默认失败校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。第 7 轮回归还覆盖 state 文件拒绝/魔数 + 暂停续扫、write 缺 `--new` 与原子替换、超长行/tail 边界和负数选择器、设备路径拒绝、`run` max_bytes=0 与提权 helper 直传 argv/env/cwd、eventlog max 边界、index 拒绝非索引、WAL 附属文件规避、query 超时/取值上限/limit 截断、fetch `-q` 忽略 `.curlrc`、MCP 取消失控 query 与 `run` 子进程树、job 后代树终止、restart 关键进程拒绝、grep >32 MB 二进制字面量 `-i`、glob 字符类，以及安装器保留 Codex 额外键与拒绝无效 exe。需要 Windows 桌面会话，不需要管理员。
+125 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、转义工具名的批量预算、异步 `watch`、`watch`/`run`/`fetch` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程或挂起的 `fetch`（stdout 与 `out=FILE` 两种模式）、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块、不限模式与超大/非有限上限拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛与 CC Switch 写入/默认失败校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。第 7 轮回归还覆盖 state 文件拒绝/魔数 + 暂停续扫、write 缺 `--new` 与原子替换、超长行/tail 边界和负数选择器、设备路径拒绝、`run` max_bytes=0 与提权 helper 直传 argv/env/cwd、eventlog max 边界、index 拒绝非索引、WAL 附属文件规避、query 超时/取值上限/limit 截断、fetch `-q` 忽略 `.curlrc`、MCP 取消失控 query 与 `run` 子进程树、job 后代树终止、restart 关键进程拒绝、grep >32 MB 二进制字面量 `-i`、glob 字符类，以及安装器保留 Codex 额外键与拒绝无效 exe。性能优化回归还覆盖 `grep -i` 字面量跨块边界与大小写混合、多文件并行池（`--files-only`、`--max`、无匹配）、`find --limit` 截断、`du` 并行目录汇总，以及 `svc` 默认与 `--full`（CLI 与 MCP）。需要 Windows 桌面会话，不需要管理员。
 
 ## 关键词 / Topics
 

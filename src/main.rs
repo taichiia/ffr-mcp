@@ -374,6 +374,7 @@ fn spec_for(cmd: &str) -> Option<Spec> {
             o.push(opt(&["--filter"], "filter", Kind::Str));
             o.push(opt(&["--state"], "state", Kind::Str));
             o.push(flag(&["--running"]));
+            o.push(flag(&["--full"]));
             o.push(flag(&["--startup"]));
             fmt_opts(&mut o);
         }

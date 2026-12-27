@@ -107,62 +107,111 @@ pub fn cmd_big(a: &Args, cx: &mut Ctx) -> CmdResult {
         .float_nz("hours")
         .map(|h| ((now0 - h * 3600.0) * 1e9) as i64);
     let t0 = Instant::now();
+    let threads = crate::fsops::par_threads();
     let mut q = DirQueue::new(&root, pending, budget);
-    while let Some(d) = q.next() {
+    const DIR_BATCH: usize = 256;
+    const DIR_PAR_MIN: usize = 32;
+    let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
+    loop {
         if crate::mcp::cancel_requested() {
             return Ok(1);
         }
-        let rd = match fs::read_dir(&d) {
-            Ok(r) => r,
-            Err(_) => {
-                errors += 1;
-                continue;
+        batch.clear();
+        while batch.len() < DIR_BATCH {
+            match q.next() {
+                Some(d) => batch.push(d),
+                None => break,
             }
-        };
-        for (ent_idx, ent) in rd.enumerate() {
-            if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
-                return Ok(1);
-            }
-            let e = match ent {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            match classify_entry(&e) {
-                Some('d') => q.push(e.path().to_string_lossy().into_owned()),
-                Some(_) => {
-                    let md = match e.metadata() {
-                        Ok(m) => m,
-                        Err(_) => {
-                            errors += 1;
-                            continue;
+        }
+        if batch.is_empty() {
+            break;
+        }
+        // Per-directory scan → None when read_dir fails, else
+        // (subdirs, entry_errors, scanned_files, top items of this dir).
+        let scan = |d: &str| -> Option<(Vec<String>, i64, u64, Vec<BigItem>)> {
+            let rd = fs::read_dir(d).ok()?;
+            let mut subdirs: Vec<String> = Vec::new();
+            let mut errs: i64 = 0;
+            let mut sc: u64 = 0;
+            let mut top_here: BinaryHeap<Reverse<BigItem>> = BinaryHeap::new();
+            for (ent_idx, ent) in rd.enumerate() {
+                if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+                    break;
+                }
+                let e = match ent {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                match classify_entry(&e) {
+                    Some('d') => subdirs.push(e.path().to_string_lossy().into_owned()),
+                    Some(_) => {
+                        let md = match e.metadata() {
+                            Ok(m) => m,
+                            Err(_) => {
+                                errs += 1;
+                                continue;
+                            }
+                        };
+                        sc += 1;
+                        let mt = mtime_ns(&md);
+                        if let Some(c) = cut_ns {
+                            if mt < c {
+                                continue;
+                            }
                         }
-                    };
-                    scanned += 1;
-                    let mt = mtime_ns(&md);
-                    if let Some(c) = cut_ns {
-                        if mt < c {
-                            continue;
-                        }
-                    }
-                    let sz = md.len();
-                    if heap.len() < topn {
-                        heap.push(Reverse(BigItem {
+                        let sz = md.len();
+                        // Full Ord comparison (size, mtime, path) keeps the top-n
+                        // set independent of traversal order when sizes tie.
+                        let it = BigItem {
                             sz,
                             mt,
                             path: e.path().to_string_lossy().into_owned(),
-                        }));
-                    } else if let Some(Reverse(ti)) = heap.peek() {
-                        if sz > ti.sz {
-                            heap.pop();
-                            heap.push(Reverse(BigItem {
-                                sz,
-                                mt,
-                                path: e.path().to_string_lossy().into_owned(),
-                            }));
+                        };
+                        if top_here.len() < topn
+                            || top_here.peek().is_some_and(|Reverse(ti)| it > *ti)
+                        {
+                            if top_here.len() >= topn {
+                                top_here.pop();
+                            }
+                            top_here.push(Reverse(it));
                         }
                     }
+                    None => {}
                 }
-                None => {}
+            }
+            Some((
+                subdirs,
+                errs,
+                sc,
+                top_here.into_iter().map(|Reverse(it)| it).collect(),
+            ))
+        };
+        let results: Vec<Option<(Vec<String>, i64, u64, Vec<BigItem>)>> =
+            if threads > 1 && batch.len() >= DIR_PAR_MIN {
+                crate::fsops::par_map(&batch, threads, scan)
+            } else {
+                batch.iter().map(|d| scan(d.as_str())).collect()
+            };
+        for res in results {
+            let (subdirs, errs, sc, top_here) = match res {
+                Some(r) => r,
+                None => {
+                    errors += 1;
+                    continue;
+                }
+            };
+            for s in subdirs {
+                q.push(s);
+            }
+            errors += errs;
+            scanned += sc;
+            for it in top_here {
+                if heap.len() < topn || heap.peek().is_some_and(|Reverse(ti)| it > *ti) {
+                    if heap.len() >= topn {
+                        heap.pop();
+                    }
+                    heap.push(Reverse(it));
+                }
             }
         }
     }

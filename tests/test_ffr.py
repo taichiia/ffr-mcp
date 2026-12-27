@@ -694,6 +694,77 @@ def main():
     check("mcp server alive after empty-pattern grep", not is_err, text[:80])
     m.close()
 
+    # ---------- grep: -i literal parallel scan + multi-file pool ----------
+    ci = os.path.join(TMP, "grep-ci-boundary.txt")
+    n = 8 * 1024 * 1024
+    buf = bytearray(b"a" * n)
+    chunk = (n + 3) // 4
+    for B in (chunk, 2 * chunk, 3 * chunk):
+        start = B - 4  # "NeEdle_CI" (9 bytes) straddles the chunk boundary
+        buf[start - 1] = 10
+        buf[start:start + 9] = b"NeEdle_CI"
+        buf[start + 9] = 10
+    open(ci, "wb").write(buf)
+    rc, out, err = run_cli(["grep", "-i", "needle_ci", ci], timeout=30)
+    hits = out.splitlines()
+    check("grep -i literal parallel boundary keeps straddling matches",
+          rc == 0 and len(hits) == 3 and all(h.endswith(b"NeEdle_CI") for h in hits),
+          (rc, len(hits), err[:120]))
+    ci2 = os.path.join(TMP, "grep-ci.txt")
+    open(ci2, "wb").write(b"HeLLo world\nnope\nhello again\n")
+    rc, out, err = run_cli(["grep", "hello", ci2, "-i"])
+    lines = out.splitlines()
+    check("grep -i literal matches mixed case",
+          rc == 0 and len(lines) == 2 and lines[0].endswith(b":1:HeLLo world") and lines[1].endswith(b":3:hello again"),
+          (rc, out[:160]))
+    gdir = os.path.join(TMP, "grep-many")
+    os.makedirs(gdir)
+    for i in range(80):
+        with open(os.path.join(gdir, "g%02d.txt" % i), "wb") as f:
+            f.write(b"hit HITX line\n" if i % 8 == 0 else b"plain line\n")
+    rc, out, err = run_cli(["grep", "HITX", gdir, "--files-only"], timeout=30)
+    files = out.splitlines()
+    check("grep --files-only over many files lists each hit once",
+          rc == 0 and len(files) == 10 and len(set(files)) == 10 and all(f.endswith(b".txt") for f in files),
+          (rc, len(files), err[:120]))
+    rc, out, err = run_cli(["grep", "HITX", gdir, "--max", "3"], timeout=30)
+    check("grep --max over many files returns exactly max rows",
+          rc == 0 and len(out.splitlines()) == 3, (rc, len(out.splitlines()), err[:120]))
+    rc, out, err = run_cli(["grep", "no-such-needle-zz", gdir], timeout=30)
+    check("grep over many files returns 3 when nothing matches", rc == 3 and out == b"", (rc, out[:80], err[:80]))
+
+    # ---------- parallel tree walk: find --limit early stop, du totals ----------
+    fl = os.path.join(TMP, "find-lim")
+    os.makedirs(fl)
+    for i in range(30):
+        open(os.path.join(fl, "f%02d.txt" % i), "w").write("x")
+    rc, out, err = run_cli(["find", fl, "--limit", "7", "--json"])
+    jl = {}
+    try:
+        jl = json.loads(out.decode("utf-8", "replace"))
+    except Exception:
+        pass
+    check("find --limit returns exactly limit rows and truncated flag",
+          rc == 0 and len(jl.get("items", [])) == 7 and jl.get("truncated") is True,
+          (rc, out[:200]))
+    pt = os.path.join(TMP, "par-tree")
+    for a in range(12):
+        for b in range(6):
+            d = os.path.join(pt, "a%02d" % a, "b%d" % b)
+            os.makedirs(d)
+            for i in range(4):
+                open(os.path.join(d, "f%d.txt" % i), "w").write("x" * 10)
+    rc, out, err = run_cli(["du", pt, "-d", "1", "--json"])
+    jd = {}
+    try:
+        jd = json.loads(out.decode("utf-8", "replace"))
+    except Exception:
+        pass
+    root_row = (jd.get("items") or [{}])[0]
+    check("du parallel dir batches totals",
+          rc == 0 and root_row.get("files") == 288 and root_row.get("bytes") == 2880,
+          (rc, root_row.get("files"), root_row.get("bytes")))
+
     # ---------- query is truly read-only ----------
     att = os.path.join(TMP, "attached.sqlite").replace("\\", "/")
     rc, out, err = run_cli(["query", db, "ATTACH DATABASE '%s' AS x" % att])
@@ -1115,6 +1186,39 @@ def main():
     check("install.ps1 rejects unverified/non-ffr exe",
           p_badexe.returncode != 0 and not os.path.exists(os.path.join(bad_inst_dir, "ffr.exe")),
           (p_badexe.returncode, (p_badexe.stdout + p_badexe.stderr)[-200:]))
+
+    # ---------- svc: fast default (enum-only) vs --full ----------
+    rc, out, err = run_cli(["svc", "--json", "--filter", "Spooler"])
+    si = []
+    try:
+        si = json.loads(out.decode("utf-8", "replace")).get("items", [])
+    except Exception:
+        pass
+    check("svc default omits config fields",
+          rc == 0 and len(si) >= 1 and "name" in si[0] and "state" in si[0] and "pid" in si[0]
+          and "start" not in si[0] and "path" not in si[0] and "account" not in si[0],
+          (rc, out[:200]))
+    rc, out, err = run_cli(["svc", "--json", "--filter", "Spooler", "--full"])
+    sf = []
+    try:
+        sf = json.loads(out.decode("utf-8", "replace")).get("items", [])
+    except Exception:
+        pass
+    check("svc --full includes start/path/account",
+          rc == 0 and len(sf) >= 1 and all(k in sf[0] for k in ("start", "path", "account", "display")),
+          (rc, out[:240]))
+    rc, out, err = run_cli(["svc", "--filter", "Spooler", "--full"])
+    check("ffi svc --full", rc == 0 and b"Spooler" in out and b"running" in out, rc)
+    m = Mcp()
+    m.init("2025-03-26")
+    text, is_err = m.tool("svc", {"filter": "Spooler", "full": True, "json": True}, timeout=10)
+    m.close()
+    msvc_ok = False
+    try:
+        msvc_ok = (not is_err) and "start" in json.loads(text).get("items", [{}])[0]
+    except Exception:
+        msvc_ok = False
+    check("mcp svc full=true returns config fields", msvc_ok, text[:200])
 
     # ---------- FFI smoke ----------
     rc, out, err = run_cli(["sysinfo", "--json"])

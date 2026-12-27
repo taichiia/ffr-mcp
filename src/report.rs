@@ -56,6 +56,19 @@ impl PartialOrd for HrItem {
     }
 }
 
+/// Per-directory result of the parallel report scan.
+struct RepDir {
+    subdirs: Vec<String>,
+    errs: i64,
+    lb: u64,
+    lf: u64,
+    hf: Vec<HfItem>,
+    hr: Vec<HrItem>,
+    age: [(u64, u64); 5],
+    recent_n: u64,
+    recent_bytes: u64,
+}
+
 fn age_idx(mt_ns: i64, now_ns: i64) -> usize {
     let age = now_ns - mt_ns;
     const D: i64 = 86_400_000_000_000;
@@ -173,83 +186,155 @@ pub fn cmd_report(a: &Args, cx: &mut Ctx) -> CmdResult {
     let topn = top.max(0) as usize;
 
     let t0 = Instant::now();
+    let threads = crate::fsops::par_threads();
     let mut q = DirQueue::new(&root, None.or_else(|| st0_pending(&st0)), budget);
-    while let Some(d) = q.next() {
+    const DIR_BATCH: usize = 256;
+    const DIR_PAR_MIN: usize = 32;
+    let mut batch: Vec<String> = Vec::with_capacity(DIR_BATCH);
+    loop {
         if crate::mcp::cancel_requested() {
             return Ok(1);
         }
-        let rd = match fs::read_dir(&d) {
-            Ok(r) => r,
-            Err(_) => {
-                errors += 1;
-                continue;
-            }
-        };
-        let mut lb: u64 = 0;
-        let mut lf: u64 = 0;
-        for (ent_idx, ent) in rd.enumerate() {
-            if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
-                return Ok(1);
-            }
-            let e = match ent {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            match classify_entry(&e) {
-                Some('d') => q.push(e.path().to_string_lossy().into_owned()),
-                Some(_) => {
-                    let md = match e.metadata() {
-                        Ok(m) => m,
-                        Err(_) => {
-                            errors += 1;
-                            continue;
-                        }
-                    };
-                    let sz = md.len();
-                    let mt = mtime_ns(&md);
-                    let path = e.path().to_string_lossy().into_owned();
-                    lb += sz;
-                    lf += 1;
-                    if hf.len() < topn {
-                        hf.push(Reverse(HfItem {
-                            sz,
-                            path: path.clone(),
-                        }));
-                    } else if let Some(Reverse(top_item)) = hf.peek() {
-                        if sz > top_item.sz {
-                            hf.pop();
-                            hf.push(Reverse(HfItem {
-                                sz,
-                                path: path.clone(),
-                            }));
-                        }
-                    }
-                    if mt >= cut_ns {
-                        recent_n += 1;
-                        recent_bytes += sz;
-                    }
-                    if hr.len() < topn {
-                        hr.push(Reverse(HrItem {
-                            mt,
-                            sz,
-                            path: path.clone(),
-                        }));
-                    } else if let Some(Reverse(top_item)) = hr.peek() {
-                        if mt > top_item.mt {
-                            hr.pop();
-                            hr.push(Reverse(HrItem { mt, sz, path }));
-                        }
-                    }
-                    let b = age_idx(mt, now0_ns);
-                    age[b].0 += sz;
-                    age[b].1 += 1;
-                }
-                None => {}
+        batch.clear();
+        while batch.len() < DIR_BATCH {
+            match q.next() {
+                Some(d) => batch.push(d),
+                None => break,
             }
         }
-        let cur = local.entry(d).or_insert((0, 0));
-        cur.0 += lb;
-        cur.1 += lf;
+        if batch.is_empty() {
+            break;
+        }
+        // Per-directory scan → None when read_dir fails (one error), else the
+        // directory's own counters plus its top-n candidates.
+        let scan = |d: &str| -> Option<RepDir> {
+            let rd = fs::read_dir(d).ok()?;
+            let mut r = RepDir {
+                subdirs: Vec::new(),
+                errs: 0,
+                lb: 0,
+                lf: 0,
+                hf: Vec::new(),
+                hr: Vec::new(),
+                age: [(0, 0); 5],
+                recent_n: 0,
+                recent_bytes: 0,
+            };
+            let mut hf_heap: BinaryHeap<Reverse<HfItem>> = BinaryHeap::new();
+            let mut hr_heap: BinaryHeap<Reverse<HrItem>> = BinaryHeap::new();
+            for (ent_idx, ent) in rd.enumerate() {
+                if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+                    break;
+                }
+                let e = match ent {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                match classify_entry(&e) {
+                    Some('d') => r.subdirs.push(e.path().to_string_lossy().into_owned()),
+                    Some(_) => {
+                        let md = match e.metadata() {
+                            Ok(m) => m,
+                            Err(_) => {
+                                r.errs += 1;
+                                continue;
+                            }
+                        };
+                        let sz = md.len();
+                        let mt = mtime_ns(&md);
+                        let path = e.path().to_string_lossy().into_owned();
+                        r.lb += sz;
+                        r.lf += 1;
+                        // Full Ord comparison keeps the top-n sets independent of
+                        // traversal order when sizes / mtimes tie.
+                        let fit = HfItem {
+                            sz,
+                            path: path.clone(),
+                        };
+                        if hf_heap.len() < topn || hf_heap.peek().is_some_and(|Reverse(t)| fit > *t)
+                        {
+                            if hf_heap.len() >= topn {
+                                hf_heap.pop();
+                            }
+                            hf_heap.push(Reverse(fit));
+                        }
+                        if mt >= cut_ns {
+                            r.recent_n += 1;
+                            r.recent_bytes += sz;
+                        }
+                        let rit = HrItem { mt, sz, path };
+                        if hr_heap.len() < topn || hr_heap.peek().is_some_and(|Reverse(t)| rit > *t)
+                        {
+                            if hr_heap.len() >= topn {
+                                hr_heap.pop();
+                            }
+                            hr_heap.push(Reverse(rit));
+                        }
+                        let b = age_idx(mt, now0_ns);
+                        r.age[b].0 += sz;
+                        r.age[b].1 += 1;
+                    }
+                    None => {}
+                }
+            }
+            r.hf = hf_heap.into_iter().map(|Reverse(it)| it).collect();
+            r.hr = hr_heap.into_iter().map(|Reverse(it)| it).collect();
+            Some(r)
+        };
+        let results: Vec<Option<RepDir>> = if threads > 1 && batch.len() >= DIR_PAR_MIN {
+            crate::fsops::par_map(&batch, threads, scan)
+        } else {
+            batch.iter().map(|d| scan(d.as_str())).collect()
+        };
+        for (i, res) in results.into_iter().enumerate() {
+            let r = match res {
+                Some(r) => r,
+                None => {
+                    errors += 1;
+                    continue;
+                }
+            };
+            let RepDir {
+                subdirs,
+                errs,
+                lb,
+                lf,
+                hf: dhf,
+                hr: dhr,
+                age: dage,
+                recent_n: drn,
+                recent_bytes: drb,
+            } = r;
+            for s in subdirs {
+                q.push(s);
+            }
+            errors += errs;
+            for b in 0..5 {
+                age[b].0 += dage[b].0;
+                age[b].1 += dage[b].1;
+            }
+            recent_n += drn;
+            recent_bytes += drb;
+            for it in dhf {
+                if hf.len() < topn || hf.peek().is_some_and(|Reverse(t)| it > *t) {
+                    if hf.len() >= topn {
+                        hf.pop();
+                    }
+                    hf.push(Reverse(it));
+                }
+            }
+            for it in dhr {
+                if hr.len() < topn || hr.peek().is_some_and(|Reverse(t)| it > *t) {
+                    if hr.len() >= topn {
+                        hr.pop();
+                    }
+                    hr.push(Reverse(it));
+                }
+            }
+            let cur = local.entry(batch[i].clone()).or_insert((0, 0));
+            cur.0 += lb;
+            cur.1 += lf;
+        }
     }
     let elapsed = elapsed0 + t0.elapsed().as_secs_f64();
     let paused = q.is_paused();

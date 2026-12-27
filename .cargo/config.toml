@@ -2,8 +2,12 @@
 # don't pay for loading 8 extra DLLs and their imports at process start
 # (startup 17.3 -> 10.7 ms measured 2026-12-26; behavior unchanged, the DLL
 # loads on first use). delayimp.lib supplies the delay-load helper.
+# crt-static links the C runtime statically (no ucrt/vcruntime DLLs to load;
+# every CLI command measured ~1.1-1.5 ms faster: --version 9.7 -> 8.3 ms,
+# exe +~120 KB). MCP mode (long-lived) is unaffected.
 [target.x86_64-pc-windows-msvc]
 rustflags = [
+  "-C", "target-feature=+crt-static",
   "-C", "link-arg=/DELAYLOAD:SHELL32.dll",
   "-C", "link-arg=/DELAYLOAD:wevtapi.dll",
   "-C", "link-arg=/DELAYLOAD:ADVAPI32.dll",

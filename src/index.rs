@@ -134,6 +134,124 @@ impl Drop for BuildCleanup {
     }
 }
 
+struct IdxDir {
+    rows: Vec<(String, i64, i64, i64)>,
+    subs: Vec<String>,
+    errs: i64,
+    // Directory exceeded INDEX_DIR_ROW_CAP entries: its buffer was dropped and
+    // the caller re-walks it on the streaming serial path.
+    too_big: bool,
+}
+
+/// Directories with at least this many entries are indexed by the streaming
+/// serial path instead of buffering all rows of the directory in memory.
+const INDEX_DIR_ROW_CAP: usize = 50_000;
+
+fn index_emit_rows(
+    rows: Vec<(String, i64, i64, i64)>,
+    ins: &mut rusqlite::Statement<'_>,
+    conn: &Connection,
+    batch: &mut Vec<(String, i64, i64, i64)>,
+    files: &mut i64,
+    dirs: &mut i64,
+    total: &mut u64,
+) -> Result<(), String> {
+    for (p, kk, s, m) in rows {
+        if kk == 1 {
+            *dirs += 1;
+        } else {
+            *files += 1;
+            *total += s as u64;
+        }
+        batch.push((p, kk, s, m));
+        if batch.len() >= 5000 {
+            for (p, kk, s, m) in batch.drain(..) {
+                ins.execute(params![p, kk, s, m])
+                    .map_err(|e| format!("ff index: {}", e))?;
+            }
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("ff index: {}", e))?;
+            conn.execute_batch("BEGIN")
+                .map_err(|e| format!("ff index: {}", e))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_walk_big_dir(
+    d: &str,
+    excl_g: &[Glob],
+    stack: &mut Vec<String>,
+    ins: &mut rusqlite::Statement<'_>,
+    conn: &Connection,
+    batch: &mut Vec<(String, i64, i64, i64)>,
+    files: &mut i64,
+    dirs: &mut i64,
+    total: &mut u64,
+    errors: &mut i64,
+) -> Result<(), String> {
+    let rd = match fs::read_dir(d) {
+        Ok(r) => r,
+        Err(_) => {
+            *errors += 1;
+            return Ok(());
+        }
+    };
+    let mut chunk: Vec<(String, i64, i64, i64)> = Vec::with_capacity(4096);
+    for (ent_idx, ent) in rd.enumerate() {
+        if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
+            return Err("ff index: cancelled".to_string());
+        }
+        let e = match ent {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let k = match classify_entry(&e) {
+            Some(k) => k,
+            None => continue,
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        let path = e.path().to_string_lossy().into_owned();
+        if k == 'd' {
+            if excl_g.iter().any(|g| g.is_match(&name)) {
+                continue;
+            }
+            let mt = match e.metadata() {
+                Ok(m) => crate::fsops::mtime_secs(&m),
+                Err(_) => 0,
+            };
+            chunk.push((path.clone(), 1, 0, mt));
+            stack.push(path);
+        } else {
+            let md = match e.metadata() {
+                Ok(m) => m,
+                Err(_) => {
+                    *errors += 1;
+                    continue;
+                }
+            };
+            let sz = md.len();
+            chunk.push((path, 0, sz as i64, crate::fsops::mtime_secs(&md)));
+        }
+        if chunk.len() >= 4096 {
+            index_emit_rows(
+                std::mem::take(&mut chunk),
+                ins,
+                conn,
+                batch,
+                files,
+                dirs,
+                total,
+            )?;
+        }
+    }
+    if !chunk.is_empty() {
+        index_emit_rows(chunk, ins, conn, batch, files, dirs, total)?;
+    }
+    Ok(())
+}
+
 pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     let root = abspath_str(&a.str("path"));
     let db_raw = a.str("db");
@@ -168,7 +286,6 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
 
     let excl = a.list("exclude");
     let excl_g: Vec<Glob> = excl.iter().map(|p| Glob::new(p, cfg!(windows))).collect();
-    let excluded = |name: &str| excl_g.iter().any(|g| g.is_match(name));
 
     let t0 = std::time::Instant::now();
     let mut errors: i64 = 0;
@@ -182,20 +299,31 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
         .map_err(|e| format!("ff index: {}", e))?;
     conn.execute_batch("BEGIN")
         .map_err(|e| format!("ff index: {}", e))?;
-    while let Some(d) = stack.pop() {
-        if crate::mcp::cancel_requested() {
-            return Err("ff index: cancelled".to_string());
-        }
-        let rd = match fs::read_dir(&d) {
-            Ok(r) => r,
-            Err(_) => {
-                errors += 1;
-                continue;
-            }
+    let threads = crate::fsops::par_threads();
+    const DIR_BATCH: usize = 256;
+    const DIR_PAR_MIN: usize = 32;
+    let mut batch_dirs: Vec<String> = Vec::with_capacity(DIR_BATCH);
+    // Per-directory scan → None when read_dir fails (one error), else the rows
+    // to insert and the subdirectories to descend into.  The SQLite writes stay
+    // on this thread; only the filesystem walk is parallel.
+    let scan = |d: &str| -> Option<IdxDir> {
+        let rd = fs::read_dir(d).ok()?;
+        let mut out = IdxDir {
+            rows: Vec::new(),
+            subs: Vec::new(),
+            errs: 0,
+            too_big: false,
         };
         for (ent_idx, ent) in rd.enumerate() {
             if ent_idx % 1024 == 0 && crate::mcp::cancel_requested() {
-                return Err("ff index: cancelled".to_string());
+                break;
+            }
+            if out.rows.len() >= INDEX_DIR_ROW_CAP {
+                out.too_big = true;
+                out.rows.clear();
+                out.subs.clear();
+                out.errs = 0;
+                break;
             }
             let e = match ent {
                 Ok(e) => e,
@@ -208,39 +336,84 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path().to_string_lossy().into_owned();
             if k == 'd' {
-                if excluded(&name) {
+                if excl_g.iter().any(|g| g.is_match(&name)) {
                     continue;
                 }
                 let mt = match e.metadata() {
                     Ok(m) => crate::fsops::mtime_secs(&m),
                     Err(_) => 0,
                 };
-                batch.push((path.clone(), 1, 0, mt));
-                dirs += 1;
-                stack.push(path);
+                out.rows.push((path.clone(), 1, 0, mt));
+                out.subs.push(path);
             } else {
                 let md = match e.metadata() {
                     Ok(m) => m,
                     Err(_) => {
-                        errors += 1;
+                        out.errs += 1;
                         continue;
                     }
                 };
                 let sz = md.len();
-                batch.push((path, 0, sz as i64, crate::fsops::mtime_secs(&md)));
-                files += 1;
-                total += sz;
+                out.rows
+                    .push((path, 0, sz as i64, crate::fsops::mtime_secs(&md)));
             }
-            if batch.len() >= 5000 {
-                for (p, kk, s, m) in batch.drain(..) {
-                    ins.execute(params![p, kk, s, m])
-                        .map_err(|e| format!("ff index: {}", e))?;
+        }
+        Some(out)
+    };
+    let mut big_dirs: Vec<String> = Vec::new();
+    while !stack.is_empty() {
+        if crate::mcp::cancel_requested() {
+            return Err("ff index: cancelled".to_string());
+        }
+        batch_dirs.clear();
+        while batch_dirs.len() < DIR_BATCH {
+            match stack.pop() {
+                Some(d) => batch_dirs.push(d),
+                None => break,
+            }
+        }
+        let results: Vec<Option<IdxDir>> = if threads > 1 && batch_dirs.len() >= DIR_PAR_MIN {
+            crate::fsops::par_map(&batch_dirs, threads, scan)
+        } else {
+            batch_dirs.iter().map(|d| scan(d.as_str())).collect()
+        };
+        big_dirs.clear();
+        for (di, res) in results.into_iter().enumerate() {
+            let out = match res {
+                Some(o) => o,
+                None => {
+                    errors += 1;
+                    continue;
                 }
-                conn.execute_batch("COMMIT")
-                    .map_err(|e| format!("ff index: {}", e))?;
-                conn.execute_batch("BEGIN")
-                    .map_err(|e| format!("ff index: {}", e))?;
+            };
+            errors += out.errs;
+            if out.too_big {
+                big_dirs.push(batch_dirs[di].clone());
+                continue;
             }
+            for d in out.subs {
+                stack.push(d);
+            }
+            index_emit_rows(
+                out.rows, &mut ins, &conn, &mut batch, &mut files, &mut dirs, &mut total,
+            )?;
+        }
+        for d in &big_dirs {
+            index_walk_big_dir(
+                d,
+                &excl_g,
+                &mut stack,
+                &mut ins,
+                &conn,
+                &mut batch,
+                &mut files,
+                &mut dirs,
+                &mut total,
+                &mut errors,
+            )?;
+        }
+        if crate::mcp::cancel_requested() {
+            return Err("ff index: cancelled".to_string());
         }
     }
     for (p, kk, s, m) in batch.drain(..) {

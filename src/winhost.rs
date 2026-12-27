@@ -203,6 +203,8 @@ pub mod imp {
         let mut rows: Vec<Value> = Vec::new();
         let mut events: Vec<HANDLE> = vec![std::ptr::null_mut(); 32];
         let mut count_total = 0usize;
+        let mut pubm_cache: std::collections::HashMap<String, HANDLE> =
+            std::collections::HashMap::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if crate::mcp::cancel_requested() || std::time::Instant::now() >= deadline {
@@ -264,7 +266,7 @@ pub mod imp {
                     let (rec, tm, lvl, eid, prov, ch) = parse_event_xml(&xml);
                     let mut msg = String::new();
                     if a.flag("messages") {
-                        msg = format_message(ev, &prov);
+                        msg = format_message(ev, &prov, &mut pubm_cache);
                     }
                     rows.push(obj(vec![
                         ("time", vs_owned(tm)),
@@ -284,6 +286,11 @@ pub mod imp {
             }
         }
         unsafe { EvtClose(hq) };
+        for h in pubm_cache.values() {
+            if !h.is_null() {
+                unsafe { EvtClose(*h) };
+            }
+        }
         if json {
             let v = obj(vec![("log", vs_owned(log)), ("items", Value::Array(rows))]);
             let _ = writeln!(cx.out, "{}", py_json(&v));
@@ -364,11 +371,29 @@ pub mod imp {
         (rec, tm, lvl, eid, prov, ch)
     }
 
-    fn format_message(ev: HANDLE, provider: &str) -> String {
+    /// Format one event's message. Publisher metadata handles are cached per
+    /// provider across events (opening one per event dominated `--messages`).
+    fn format_message(
+        ev: HANDLE,
+        provider: &str,
+        pubm_cache: &mut std::collections::HashMap<String, HANDLE>,
+    ) -> String {
         unsafe {
-            let wp = w(provider);
-            let pubm =
-                EvtOpenPublisherMetadata(std::ptr::null_mut(), wp.as_ptr(), std::ptr::null(), 0, 0);
+            let pubm = match pubm_cache.get(provider).copied() {
+                Some(h) => h,
+                None => {
+                    let wp = w(provider);
+                    let h = EvtOpenPublisherMetadata(
+                        std::ptr::null_mut(),
+                        wp.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                    );
+                    pubm_cache.insert(provider.to_string(), h);
+                    h
+                }
+            };
             if pubm.is_null() {
                 return String::new();
             }
@@ -386,7 +411,6 @@ pub mod imp {
                 &mut used,
             );
             if used == 0 {
-                EvtClose(pubm);
                 return String::new();
             }
             let mut buf = vec![0u16; used as usize + 2];
@@ -401,16 +425,14 @@ pub mod imp {
                 buf.as_mut_ptr(),
                 &mut used,
             );
-            let s = if r != 0 {
+            if r != 0 {
                 // `used` includes the terminating NUL(s); trim them.
                 String::from_utf16_lossy(&buf[..used as usize])
                     .trim_end_matches('\0')
                     .to_string()
             } else {
                 String::new()
-            };
-            EvtClose(pubm);
-            s
+            }
         }
     }
 
@@ -501,6 +523,39 @@ pub mod imp {
         }
     }
 
+    /// QueryServiceConfigW on an opened service.  Retries once with the size
+    /// requested via `needed` when the fixed 8 KiB buffer is too small
+    /// (previously that silently fell back to start="boot"/empty path).
+    unsafe fn query_svc_config(svc: HANDLE) -> Option<(u32, String, String)> {
+        // Vec<u64> keeps the buffer 8-byte aligned for the struct cast below.
+        let mut cbuf: Vec<u64> = vec![0; 8192 / 8];
+        let mut cneed: u32 = 0;
+        let mut ok = QueryServiceConfigW(
+            svc,
+            cbuf.as_mut_ptr() as *mut u8,
+            (cbuf.len() * 8) as u32,
+            &mut cneed,
+        ) != 0;
+        if !ok && cneed as usize > cbuf.len() * 8 && (cneed as usize) <= (1 << 20) {
+            cbuf = vec![0; (cneed as usize).div_ceil(8)];
+            ok = QueryServiceConfigW(
+                svc,
+                cbuf.as_mut_ptr() as *mut u8,
+                (cbuf.len() * 8) as u32,
+                &mut cneed,
+            ) != 0;
+        }
+        if !ok {
+            return None;
+        }
+        let cfg = &*(cbuf.as_ptr() as *const QueryserviceconfigW);
+        Some((
+            cfg.start_type,
+            cstr_wide(cfg.binary_path_name),
+            cstr_wide(cfg.service_start_name),
+        ))
+    }
+
     fn svc_startup(a: &Args, cx: &mut Ctx) -> CmdResult {
         let json = a.flag("json");
         let filter = a.str("filter").to_lowercase();
@@ -578,6 +633,11 @@ pub mod imp {
         let state_want = a.str("state").to_lowercase();
         let only_running = a.flag("running");
         let json = a.flag("json");
+        // `--full` adds start/path/account, which costs one OpenServiceW +
+        // QueryServiceConfigW round trip per service; the default stays at the
+        // enumeration data (name/display/state/pid) so it is ~1.4x faster than
+        // `sc query state= all` instead of losing to it.
+        let full = a.flag("full");
         let mut buf = vec![0u8; 256 * 1024];
         let mut needed: u32 = 0;
         let mut returned: u32 = 0;
@@ -646,93 +706,82 @@ pub mod imp {
         // Parallel per-service config fetch (threads open their own SCM handles).
         let n = pending.len();
         let mut cfgs: Vec<(u32, String, String)> = vec![(0, String::new(), String::new()); n];
-        let ncpu = std::thread::available_parallelism()
-            .map(|v| v.get())
-            .unwrap_or(1);
-        if n >= 8 && ncpu >= 2 {
-            let nthr = ncpu.min(8);
-            let chunk = n.div_ceil(nthr);
-            std::thread::scope(|scope| {
-                for (pin, cout) in pending.chunks(chunk).zip(cfgs.chunks_mut(chunk)) {
-                    scope.spawn(move || {
-                        let scm2 =
-                            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), 0x0001) };
-                        if scm2.is_null() {
-                            return;
-                        }
-                        for (i, p) in pin.iter().enumerate() {
-                            let wn = w(&p.0);
-                            let svc = unsafe { OpenServiceW(scm2, wn.as_ptr(), 0x0001 | 0x0004) };
-                            if svc.is_null() {
-                                continue;
+        if full {
+            let ncpu = std::thread::available_parallelism()
+                .map(|v| v.get())
+                .unwrap_or(1);
+            if n >= 8 && ncpu >= 2 {
+                let nthr = ncpu.min(16);
+                let chunk = n.div_ceil(nthr);
+                std::thread::scope(|scope| {
+                    for (pin, cout) in pending.chunks(chunk).zip(cfgs.chunks_mut(chunk)) {
+                        scope.spawn(move || {
+                            let scm2 = unsafe {
+                                OpenSCManagerW(std::ptr::null(), std::ptr::null(), 0x0001)
+                            };
+                            if scm2.is_null() {
+                                return;
                             }
-                            let mut cbuf = vec![0u8; 8192];
-                            let mut cneed: u32 = 0;
-                            if unsafe {
-                                QueryServiceConfigW(
-                                    svc,
-                                    cbuf.as_mut_ptr(),
-                                    cbuf.len() as u32,
-                                    &mut cneed,
-                                )
-                            } != 0
-                            {
-                                let cfg =
-                                    unsafe { &*(cbuf.as_ptr() as *const QueryserviceconfigW) };
-                                cout[i] = (
-                                    cfg.start_type,
-                                    cstr_wide(cfg.binary_path_name),
-                                    cstr_wide(cfg.service_start_name),
-                                );
+                            for (i, p) in pin.iter().enumerate() {
+                                let wn = w(&p.0);
+                                let svc =
+                                    unsafe { OpenServiceW(scm2, wn.as_ptr(), 0x0001 | 0x0004) };
+                                if svc.is_null() {
+                                    continue;
+                                }
+                                if let Some(c) = unsafe { query_svc_config(svc) } {
+                                    cout[i] = c;
+                                }
+                                unsafe { CloseServiceHandle(svc) };
                             }
-                            unsafe { CloseServiceHandle(svc) };
-                        }
-                        unsafe { CloseServiceHandle(scm2) };
-                    });
+                            unsafe { CloseServiceHandle(scm2) };
+                        });
+                    }
+                });
+            } else {
+                for (i, p) in pending.iter().enumerate() {
+                    let wn = w(&p.0);
+                    let svc = unsafe { OpenServiceW(scm, wn.as_ptr(), 0x0001 | 0x0004) };
+                    if svc.is_null() {
+                        continue;
+                    }
+                    if let Some(c) = unsafe { query_svc_config(svc) } {
+                        cfgs[i] = c;
+                    }
+                    unsafe { CloseServiceHandle(svc) };
                 }
-            });
-        } else {
-            for (i, p) in pending.iter().enumerate() {
-                let wn = w(&p.0);
-                let svc = unsafe { OpenServiceW(scm, wn.as_ptr(), 0x0001 | 0x0004) };
-                if svc.is_null() {
-                    continue;
-                }
-                let mut cbuf = vec![0u8; 8192];
-                let mut cneed: u32 = 0;
-                if unsafe {
-                    QueryServiceConfigW(svc, cbuf.as_mut_ptr(), cbuf.len() as u32, &mut cneed)
-                } != 0
-                {
-                    let cfg = unsafe { &*(cbuf.as_ptr() as *const QueryserviceconfigW) };
-                    cfgs[i] = (
-                        cfg.start_type,
-                        cstr_wide(cfg.binary_path_name),
-                        cstr_wide(cfg.service_start_name),
-                    );
-                }
-                unsafe { CloseServiceHandle(svc) };
             }
         }
         unsafe { CloseServiceHandle(scm) };
         let mut rows: Vec<Value> = Vec::with_capacity(n);
-        for (i, p) in pending.iter().enumerate() {
-            let (start, path, acct) = &cfgs[i];
-            rows.push(obj(vec![
-                ("name", vs_owned(p.0.clone())),
-                ("display", vs_owned(p.1.clone())),
-                ("state", vs_owned(p.2.clone())),
-                ("start", vs_owned(start_name(*start).into())),
-                ("pid", jnum_u(p.3 as u64)),
-                ("path", vs_owned(path.clone())),
-                ("account", vs_owned(acct.clone())),
-            ]));
+        if full {
+            for (i, p) in pending.iter().enumerate() {
+                let (start, path, acct) = &cfgs[i];
+                rows.push(obj(vec![
+                    ("name", vs_owned(p.0.clone())),
+                    ("display", vs_owned(p.1.clone())),
+                    ("state", vs_owned(p.2.clone())),
+                    ("start", vs_owned(start_name(*start).into())),
+                    ("pid", jnum_u(p.3 as u64)),
+                    ("path", vs_owned(path.clone())),
+                    ("account", vs_owned(acct.clone())),
+                ]));
+            }
+        } else {
+            for p in pending.iter() {
+                rows.push(obj(vec![
+                    ("name", vs_owned(p.0.clone())),
+                    ("display", vs_owned(p.1.clone())),
+                    ("state", vs_owned(p.2.clone())),
+                    ("pid", jnum_u(p.3 as u64)),
+                ]));
+            }
         }
         if json {
             let cnt = rows.len() as u64;
             let v = obj(vec![("items", Value::Array(rows)), ("count", jnum_u(cnt))]);
             let _ = writeln!(cx.out, "{}", py_json(&v));
-        } else {
+        } else if full {
             let _ = writeln!(cx.out, "name\tstate\tstart\tpid\tdisplay");
             for r in &rows {
                 let _ = writeln!(
@@ -741,6 +790,18 @@ pub mod imp {
                     r.get("name").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("state").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("start").and_then(|v| v.as_str()).unwrap_or(""),
+                    r.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
+                    r.get("display").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+        } else {
+            let _ = writeln!(cx.out, "name\tstate\tpid\tdisplay");
+            for r in &rows {
+                let _ = writeln!(
+                    cx.out,
+                    "{}\t{}\t{}\t{}",
+                    r.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    r.get("state").and_then(|v| v.as_str()).unwrap_or(""),
                     r.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
                     r.get("display").and_then(|v| v.as_str()).unwrap_or("")
                 );
@@ -803,6 +864,8 @@ pub mod imp {
             String::new()
         };
         let pid_filter = a.opt_i("pid");
+        // One process-name lookup per pid instead of per connection row.
+        let mut pcache: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
         // TCP_TABLE_OWNER_PID_LISTENER = 3 ; TCP_TABLE_OWNER_PID_ALL = 5 ; AF_INET = 2
         let mut rows: Vec<Value> = Vec::new();
         let classes: &[(u32, &str)] = &[(3, "listen"), (5, "conn")];
@@ -864,7 +927,7 @@ pub mod imp {
                             ("local", vs_owned(format!("{}:{}", laddr, lport))),
                             ("remote", vs_owned(format!("{}:{}", raddr, rport))),
                             ("pid", jnum_u(pid as u64)),
-                            ("proc", vs_owned(proc_name(pid))),
+                            ("proc", vs_owned(proc_name_cached(&mut pcache, pid))),
                         ]));
                     }
                 }
@@ -933,7 +996,7 @@ pub mod imp {
                             ("local", vs_owned(format!("[{}]:{}", la, lport))),
                             ("remote", vs_owned(format!("[{}]:{}", ra, rport))),
                             ("pid", jnum_u(pid as u64)),
-                            ("proc", vs_owned(proc_name(pid))),
+                            ("proc", vs_owned(proc_name_cached(&mut pcache, pid))),
                         ]));
                     }
                 }
@@ -1002,6 +1065,15 @@ pub mod imp {
             let full = String::from_utf16_lossy(&buf[..sz as usize]);
             full.rsplit('\\').next().unwrap_or("").to_string()
         }
+    }
+
+    fn proc_name_cached(cache: &mut std::collections::HashMap<u32, String>, pid: u32) -> String {
+        if let Some(v) = cache.get(&pid) {
+            return v.clone();
+        }
+        let s = proc_name(pid);
+        cache.insert(pid, s.clone());
+        s
     }
 
     #[repr(C)]

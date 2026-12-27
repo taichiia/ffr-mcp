@@ -446,3 +446,70 @@ impl Glob {
 pub fn match_name(name: &str, pat: &str) -> bool {
     Glob::new(pat, cfg!(windows)).is_match(name)
 }
+
+// --------------------------------------------------------------------------- //
+// small parallel helpers (scoped threads, deterministic input order)
+// --------------------------------------------------------------------------- //
+
+/// Worker count for parallel tree scans: enough to hide directory-scan
+/// latency, capped so small trees do not pay for a large pool.
+pub fn par_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
+fn par_run<T, F>(n: usize, threads: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    if threads <= 1 || n <= 1 {
+        return (0..n).map(f).collect();
+    }
+    let workers = threads.min(n);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, T)>();
+    let cancel = crate::mcp::current_cancel();
+    {
+        let next = &next;
+        let f = &f;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let cancel = cancel.clone();
+                scope.spawn(move || {
+                    crate::mcp::set_current_cancel(cancel);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let v = f(i);
+                        if tx.send((i, v)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for (i, v) in rx.try_iter() {
+        out[i] = Some(v);
+    }
+    out.into_iter()
+        .map(|v| v.expect("par_map: worker result missing"))
+        .collect()
+}
+
+/// Map `f` over `items` on a small thread pool; results keep input order.
+pub fn par_map<T, F>(items: &[String], threads: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(&str) -> T + Sync,
+{
+    let f = &f;
+    par_run(items.len(), threads, |i| f(items[i].as_str()))
+}
