@@ -9,7 +9,7 @@
 
 **Fast file search + 36 native Windows host tools over MCP — running on the host, outside the agent sandbox, in one ~4 MB Rust exe with ~10 ms startup and zero runtime.**
 
-**Fast by design:** ~10 ms cold start, no shell spawn per call, streaming `grep`, single-pass `report`, SQLite snapshots — up to 230× faster than PowerShell on common Windows tasks.
+**Fast by design:** ~10 ms cold start, no shell spawn per call, streaming `grep`, single-pass `report`, SQLite snapshots — faster than the Windows native tool in 41 of 42 benchmark tasks, up to 181× (`systeminfo`) and 9–34× faster than PowerShell equivalents.
 
 `ffr-mcp` is a stdio MCP server and CLI for Claude Desktop, Claude Code, Codex and any MCP-capable client. Your MCP client launches it as a host process, giving the agent a direct link outside its sandbox to real files, processes and Windows APIs. Search files (`grep`, `find`, `report`, SQLite `index`/`query`/`diff`) and act on the host (`run`, registry, services, Event Log, TCP ports, windows, clipboard, screenshots, jobs, app restart) from one native Win32 binary. No Python, Node or Electron runtime.
 
@@ -52,7 +52,7 @@
 Built so every agent call is fast, cheap and bounded — not just to win a micro-benchmark.
 
 - **Fast startup, no shell tax**: native Rust/Win32, ~10 ms cold start; no interpreter or runtime boot, and no PowerShell/cmd spawn per operation. Compared with running PowerShell for each file task, that removes hundreds of milliseconds to seconds of overhead per tool call.
-- **Measured speed**: `sysinfo` 230× faster than PowerShell, large-file `read --tail` 41×, `svc --filter` / `eventlog --messages` 19–23×, and case-insensitive regex `grep` on a 22 MB file 12.5× faster than `findstr` (full chart and baseline notes in **Performance highlights** below; measured on a Ryzen 9 8940HX, gains vary by workload).
+- **Measured speed**: `sysinfo` 181× faster than `systeminfo`, large-file `read --tail` 33×, `read --head` 23×, `report`/`big`/`recent` 24–34× faster than PowerShell, `svc --filter` 17× and `eventlog --messages` 9× faster than PowerShell, case-insensitive regex `grep` on a 22 MB file 9.9× faster than `findstr`, and 3.9–5.8× faster on a 15k-file tree vs `robocopy`/`cmd dir`/`findstr` (42-scenario chart and baseline notes in **Performance highlights** below; measured on a Ryzen 9 8940HX, gains vary by workload; the only slower case is `svc --full`, 0.92×, which queries per-service config fields that `sc query state= all` does not).
 - **Streaming, single-pass, bounded**: `grep` emits rows as it scans (serial path); its parallel path buffers only a bounded ordered batch (≤16 MiB, per-file cap 8 MiB, longer output falls back to serial streaming), no mmap, and respects `max_file_size_mb` (default 64 MiB; unlimited is rejected for binary + regex); `report` walks a tree once instead of five scans; large `read --tail` scans backward in a bounded window; over-long lines are capped with markers.
 - **Index once, query instantly**: SQLite `index` snapshots make repeated `du --db`, `big --db`, `recent --db`, `find --db` and SQL `query` instant; `diff` compares two snapshots without rescanning the tree.
 - **Efficient in the agent loop**: `batch` packs up to 32 tool calls into one MCP round trip; compact TAB output plus `--json`/`--jsonl`/`--tsv`/`--fields` controls token use; results are capped at 2 MiB with explicit truncation markers; `report` replaces multiple stat passes; per-query timeouts and `notifications/cancelled` stop runaway work.
@@ -201,26 +201,29 @@ Output conventions: default is bare TAB-separated rows (no headers); `--json`, `
 
 ## Performance highlights
 
-![ffr vs native Windows tools — speed-up chart (chart labels: 提速倍数 = speed-up = baseline ÷ ffr, log scale)](docs/benchmark.png)
+![ffr 3.3.1 vs Windows native tools — speed-up chart (42 paired benchmarks, log scale)](docs/benchmark.png)
 
-Selected results from the development benchmarks (median wall-clock, Windows 11 x64, AMD Ryzen 9 8940HX 16C/32T; baselines are the built-in Windows tools measured on the same machine in the same session; numbers vary by machine/workload; speed-up = baseline ÷ ffr):
+Selected results from the v3.3.1 benchmarks (42-scenario chart above; median wall-clock, Windows 11 x64, AMD Ryzen 9 8940HX 16C/32T; baselines are the built-in Windows tools measured on the same machine in the same session; numbers vary by machine/workload; speed-up = baseline ÷ ffr):
 
 | Task | ffr | Baseline | Speed-up |
 |---|---:|---:|---:|
-| `sysinfo` (system overview) | 16.5 ms | PowerShell 3802.8 ms | **230×** |
-| `read --tail` large file | 12.4 ms | PowerShell 510.6 ms | **41.1×** |
-| `eventlog --messages` (log message parsing) | 16.9 ms | PowerShell 382.5 ms | **22.6×** |
-| `read --head` large file | 13.0 ms | PowerShell 274.0 ms | **21.1×** |
-| `svc --filter` (service filter) | 12.7 ms | PowerShell 243.6 ms | **19.2×** |
-| `grep` 22 MB, regex `-i` | 21.6 ms | findstr 269.4 ms | **12.5×** |
-| `ls` (directory enumeration) | 12.8 ms | cmd dir 29.2 ms | **2.28×** |
-| `net --listen` (TCP endpoint enumeration) | 11.4 ms | netstat 21.9 ms | **1.92×** |
-| `grep` 22 MB, literal | 26.8 ms | findstr 49.6 ms | **1.85×** |
-| `du` (recursive size) | 14.8 ms | robocopy 26.9 ms | **1.82×** |
-| `find` (recursive search) | 17.4 ms | cmd dir /s 28.4 ms | **1.63×** |
-| `grep` 30 log files | 11.4 ms | findstr 17.9 ms | **1.57×** |
+| `sysinfo` (system overview) | 17.9 ms | systeminfo.exe 3232.1 ms | **181×** |
+| `read --tail` large file | 11.3 ms | PowerShell Get-Content -Tail 368.7 ms | **32.5×** |
+| `report` (1.7k-file tree, one pass) | 15.3 ms | PowerShell Get-ChildItem 378.7 ms | **24.8×** |
+| `big` top-10 (1.7k-file tree) | 16.0 ms | PowerShell Get-ChildItem 378.8 ms | **23.7×** |
+| `recent` top-10 (1.7k-file tree) | 15.3 ms | PowerShell Get-ChildItem 382.6 ms | **25.0×** |
+| `read --head` large file | 10.8 ms | PowerShell Get-Content -TotalCount 246.8 ms | **22.9×** |
+| `svc --filter` (service filter) | 14.1 ms | PowerShell Get-Service 241.7 ms | **17.1×** |
+| `grep` 22 MB, regex `-i` | 21.2 ms | findstr 210.0 ms | **9.9×** |
+| `eventlog --messages` (10 events) | 29.2 ms | PowerShell Get-WinEvent 267.3 ms | **9.2×** |
+| `grep` 22 MB, literal | 19.5 ms | findstr 40.1 ms | **2.06×** |
+| `ls` 1,500 files | 10.6 ms | cmd dir /b 23.9 ms | **2.25×** |
+| `du` (recursive size) | 12.9 ms | robocopy 27.9 ms | **2.16×** |
+| `net --listen` (TCP endpoints) | 11.9 ms | netstat 20.5 ms | **1.72×** |
+| `find` (recursive search) | 14.3 ms | cmd dir /s 24.5 ms | **1.71×** |
+| `grep` 30 log files | 10.5 ms | findstr 15.6 ms | **1.49×** |
 
-Process startup is ~10 ms (`--version`) — faster than `findstr` with no arguments (13.2 ms) and 30×+ faster than PowerShell.
+Process startup is ~10 ms (`--version`) — faster than `findstr` with no arguments (15.4 ms here) and `cmd /c exit` (17.5 ms). The 15k-file / 600-directory scale tree is covered by the same chart: `grep` 3.9–5.8× faster than `findstr`, `du` 3.9× faster than `robocopy`, `find` 4.9× faster than `cmd dir /s`, and `report`/`big`/`recent` 26–34× faster than PowerShell. The only case slower than its native baseline is `svc --full` (0.92×), which also returns per-service start/path/account fields that `sc query state= all` does not.
 
 ## Tools (36)
 
