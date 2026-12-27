@@ -7,9 +7,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
 
-**Fast file search + 36 native Windows host tools over MCP — in one ~4 MB Rust exe with ~10 ms startup and zero runtime.**
+**Fast file search + 36 native Windows host tools over MCP — running on the host, outside the agent sandbox, in one ~4 MB Rust exe with ~10 ms startup and zero runtime.**
 
-`ffr-mcp` is a stdio MCP server and CLI for Claude Desktop, Claude Code, Codex and any MCP-capable client. Search files (`grep`, `find`, `report`, SQLite `index`/`query`/`diff`) and act on the host (`run`, registry, services, Event Log, TCP ports, windows, clipboard, screenshots, jobs, app restart) from one native Win32 binary. No Python, Node or Electron runtime.
+`ffr-mcp` is a stdio MCP server and CLI for Claude Desktop, Claude Code, Codex and any MCP-capable client. Your MCP client launches it as a host process, giving the agent a direct link outside its sandbox to real files, processes and Windows APIs. Search files (`grep`, `find`, `report`, SQLite `index`/`query`/`diff`) and act on the host (`run`, registry, services, Event Log, TCP ports, windows, clipboard, screenshots, jobs, app restart) from one native Win32 binary. No Python, Node or Electron runtime.
 
 ![ffr-mcp terminal demo — real ffr output for --version, grep, report, query and run](docs/demo.gif)
 
@@ -45,6 +45,26 @@
 
 `ffr.exe` needs no Rust, Python, Node or runtime. Want the installer to copy it to `%LOCALAPPDATA%\Programs\ffr`, update `PATH`, and wire up Claude Desktop, Codex and CC Switch? See [One-click deploy](#one-click-deploy-windows) below (Python 3.11+ is required for the Codex/CC Switch steps).
 
+## Performance & efficiency
+
+Built so every agent call is fast, cheap and bounded — not just to win a micro-benchmark.
+
+- **Fast startup, no shell tax**: native Rust/Win32, ~10 ms cold start; no interpreter or runtime boot, and no PowerShell/cmd spawn per operation. Compared with running PowerShell for each file task, that removes hundreds of milliseconds to seconds of overhead per tool call.
+- **Measured speed**: `sysinfo` 230× faster than PowerShell, large-file `read --tail` 41×, `svc --filter` / `eventlog --messages` 19–23×, and case-insensitive regex `grep` on a 22 MB file 12.5× faster than `findstr` (full chart and baseline notes in **Performance highlights** below; measured on a Ryzen 9 8940HX, gains vary by workload).
+- **Streaming, single-pass, bounded**: `grep` emits rows while scanning (no result accumulation, no mmap) and respects `max_file_size_mb` (default 64 MiB; unlimited is rejected for binary + regex); `report` walks a tree once instead of five scans; large `read --tail` scans backward in a bounded window; over-long lines are capped with markers.
+- **Index once, query instantly**: SQLite `index` snapshots make repeated `du --db`, `big --db`, `recent --db`, `find --db` and SQL `query` instant; `diff` compares two snapshots without rescanning the tree.
+- **Efficient in the agent loop**: `batch` packs up to 32 tool calls into one MCP round trip; compact TAB output plus `--json`/`--jsonl`/`--tsv`/`--fields` controls token use; results are capped at 2 MiB with explicit truncation markers; `report` replaces multiple stat passes; per-query timeouts and `notifications/cancelled` stop runaway work.
+- **Huge trees stay bounded**: `--budget`/`--state` pauses and resumes long scans, cancellation is checked during traversal, and `grep`/`read` stream instead of accumulating.
+
+## Host access & permissions (outside the sandbox)
+
+`ffr.exe mcp` is started by your MCP client as a normal host process and speaks MCP over stdio. It is not confined to the agent's filesystem/network/process sandbox, so the agent gets a direct **host link** to the real machine:
+
+- **Real host files and Windows APIs**: operate on files, directories and ACLs your Windows account can reach; inspect processes, open handles, services, registry, Event Log, TCP endpoints, windows, clipboard and scheduled tasks; take screenshots and restart apps. Things a sandbox normally blocks — screenshots, registry, services, Event Log, open-handle lookup, terminating/relaunching apps — are ordinary tool calls here.
+- **Your privileges, not SYSTEM**: actions run with your user token and integrity level. Windows ACLs still apply; `run --elevate` triggers UAC when elevation is requested (and `usn` requires an elevated/admin session) — everything else runs at your normal integrity level.
+- **Explicit trust model**: the 14 file/search tools inspect and index data (`index` writes only the snapshot DB path you pass); the 22 host-side tools can change the machine (run commands, write/patch files, kill/restart processes, manage scheduled tasks) with your privileges and **no confirmation prompt** — the same trust as running a script yourself. Enable `ff` as you would a local automation tool. Built-in guardrails: `dry_run`, Recycle Bin `trash`, atomic writes, PID + creation-time verification, critical-process refusal, bounded resources, timeouts and cancellation.
+- **Works alongside sandboxed agents**: Claude Desktop, Claude Code, Codex and other MCP clients launch the server locally; the agent keeps its sandboxed tools and calls `ff` only when it needs real host reach or fast Windows-native operations.
+
 ## Real use cases
 
 | Ask your agent | ffr tools it uses |
@@ -59,8 +79,8 @@
 
 ## Why ffr
 
-- **Native Windows, not a wrapper**: Win32 APIs throughout (ReadDirectoryChangesW, NTFS USN journal, Restart Manager, Event Log, IP Helper, Shell) — no PowerShell spawn per file, no Python/Node runtime.
-- **Fast**: ~10 ms process startup, streaming `grep`, single-pass `report`, SQLite snapshots (`index`/`query`/`diff`), reverse-chunk log tails. See the [benchmark chart](docs/benchmark.png).
+- **Fast by design**: ~10 ms process startup, streaming `grep`, single-pass `report`, SQLite snapshots (`index`/`query`/`diff`), reverse-chunk log tails, bounded memory. See the [benchmark chart](docs/benchmark.png).
+- **Real host access, outside the sandbox**: launched by your MCP client on the host; Win32 APIs throughout (ReadDirectoryChangesW, NTFS USN journal, Restart Manager, Event Log, IP Helper, Shell) — no PowerShell spawn per file, no Python/Node runtime.
 - **One binary, 36 typed tools**: 14 read-only file/search tools + 22 host-side tools (`run`, `write`, registry, services, TCP table, Event Log, windows, clipboard, screenshots, scheduled tasks, background jobs, app restart).
 - **Built for agents**: TAB/JSON/JSONL/TSV output, stable exit codes, `batch`, cancellable calls, 2 MiB result cap, `--budget`/`--state` pause/resume, and PID-reuse-safe job/restart handling.
 

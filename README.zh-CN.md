@@ -7,9 +7,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square)
 
-**快速文件搜索 + 36 个原生 Windows 主机工具，通过 MCP 暴露 —— 单个 ~4 MB Rust exe，~10 ms 启动，零运行时依赖。**
+**快速文件搜索 + 36 个原生 Windows 主机工具，通过 MCP 暴露 —— 直接在宿主机（Agent 沙箱之外）运行，单个 ~4 MB Rust exe，~10 ms 启动，零运行时依赖。**
 
-`ffr-mcp` 是面向 Claude Desktop、Claude Code、Codex 以及所有支持 MCP 的客户端的 stdio MCP 服务器 + CLI。一个原生 Win32 可执行文件即可搜索文件（`grep`、`find`、`report`、SQLite `index`/`query`/`diff`）并在主机上操作（`run`、注册表、服务、事件日志、TCP 端口、窗口、剪贴板、截图、后台任务、重启应用）。不需要 Python、Node 或 Electron 运行时。
+`ffr-mcp` 是面向 Claude Desktop、Claude Code、Codex 以及所有支持 MCP 的客户端的 stdio MCP 服务器 + CLI。它由 MCP 客户端作为宿主机进程启动，为 Agent 提供一条沙箱之外、通往真实文件/进程/Windows API 的直连通道。一个原生 Win32 可执行文件即可搜索文件（`grep`、`find`、`report`、SQLite `index`/`query`/`diff`）并在主机上操作（`run`、注册表、服务、事件日志、TCP 端口、窗口、剪贴板、截图、后台任务、重启应用）。不需要 Python、Node 或 Electron 运行时。
 
 ![ffr-mcp 终端演示 —— --version、grep、report、query、run 的真实输出](docs/demo.gif)
 
@@ -45,6 +45,26 @@
 
 `ffr.exe` 本体不需要 Rust、Python、Node 或任何运行时。想用安装器把它复制到 `%LOCALAPPDATA%\Programs\ffr`、更新 `PATH` 并自动配置 Claude Desktop、Codex 和 CC Switch？请看下文的 **一键部署（Windows）**（Codex/CC Switch 步骤需要 Python 3.11+）。
 
+## 性能与效率
+
+目标是让每次 Agent 调用都更快、更省、更可控 —— 而不只是跑分。
+
+- **启动快、无 shell 开销**：原生 Rust/Win32，~10 ms 冷启动；没有解释器/运行时启动，也不会每个文件操作都起一次 PowerShell。相比用 PowerShell 完成同样的文件任务，每次调用少几百毫秒到数秒开销。
+- **实测速度**：`sysinfo` 比 PowerShell 快 230×，大日志 `read --tail` 快 41×，`svc --filter` / `eventlog --messages` 快 19–23×，22 MB 文件不区分大小写正则 `grep` 比 `findstr` 快 12.5×（完整图表与基线说明见下文 **性能亮点**；测试机 Ryzen 9 8940HX，收益因负载而异）。
+- **流式、单遍、有界**：`grep` 边扫描边输出（不堆积结果、不使用 mmap），并受 `max_file_size_mb` 限制（默认 64 MiB；二进制+正则不支持不限模式）；`report` 一次遍历替代五次扫描；大文件 `read --tail` 在有界窗口内反向扫描；超长行截断并加标记。
+- **索引一次、查询即得**：SQLite `index` 快照让重复的 `du --db`、`big --db`、`recent --db`、`find --db` 与 SQL `query` 即时完成；`diff` 直接比较两份快照，不重扫目录。
+- **对 Agent 调用循环高效**：`batch` 一次 MCP 往返最多打包 32 个工具调用；默认紧凑 TAB 输出，支持 `--json`/`--jsonl`/`--tsv`/`--fields` 控制 token 开销；结果超过 2 MiB 截断并带明确标记；`report` 一次 stat 给出多项结论；查询超时与 `notifications/cancelled` 可中止失控任务。
+- **超大目录保持有界**：`--budget`/`--state` 断点续扫；遍历时周期性检查取消；`grep`/`read` 流式处理不堆积内存。
+
+## 主机访问与权限（沙箱之外）
+
+`ffr.exe mcp` 由你的 MCP 客户端作为普通宿主机进程启动，通过 stdio 讲 MCP。它不受 Agent 的文件/网络/进程沙箱限制，因此 Agent 获得一条通往真实主机的**主机直连（host link）**：
+
+- **真实主机文件与 Windows API**：在你的 Windows 账户权限范围内操作真实文件、目录与 ACL；查看进程、文件占用、服务、注册表、事件日志、TCP 端点、窗口、剪贴板与计划任务；截屏、重启应用。沙箱通常禁止的操作——截图、注册表、服务、事件日志、查看文件占用、结束/重拉应用——在这里都是普通工具调用。
+- **使用你的权限，而非 SYSTEM**：工具以你的用户令牌与完整性级别运行；Windows ACL 仍然生效；只有显式使用 `run --elevate` 才触发 UAC（`usn` 需要管理员会话），其余按当前完整性级别运行。
+- **明确的信任模型**：14 个文件/搜索工具以只读检查与索引为主（`index` 只写入你指定路径的快照库）；22 个主机侧工具可在你的权限下改变机器（执行命令、写/改文件、结束/重启进程、管理计划任务），且**无确认提示**——和你自己运行脚本是同一级信任。启用 `ff` 应视作安装一个本地自动化工具；内置护栏包括 `dry_run`、`trash` 回收站删除、原子写入、PID + 创建时间核验、拒绝关键进程、资源上限、超时与取消。
+- **与沙箱 Agent 并存**：Claude Desktop、Claude Code、Codex 等 MCP 客户端在本地启动该服务器；Agent 保留自己的沙箱工具，只在需要真实主机能力或原生 Windows 高速操作时调用 `ff`。
+
 ## 真实使用场景
 
 | 你可以这样问 Agent | 用到的 ffr 工具 |
@@ -59,8 +79,8 @@
 
 ## 为什么选 ffr
 
-- **原生 Windows，不是壳**：全程 Win32 API（ReadDirectoryChangesW、NTFS USN 日志、Restart Manager、事件日志、IP Helper、Shell）—— 不会每个文件都起一次 PowerShell，也不需要 Python/Node 运行时。
-- **快**：~10 ms 进程启动、流式 `grep`、一次遍历的 `report`、SQLite 快照（`index`/`query`/`diff`）、反向分块日志尾读。见 [基准对比图](docs/benchmark.png)。
+- **快字优先**：~10 ms 启动、流式 `grep`、单遍 `report`、SQLite 快照（`index`/`query`/`diff`）、反向分块日志尾读、有界内存。见 [基准对比图](docs/benchmark.png)。
+- **真实主机直连（沙箱之外）**：由 MCP 客户端在宿主机启动；全程 Win32 API（ReadDirectoryChangesW、NTFS USN 日志、Restart Manager、事件日志、IP Helper、Shell）—— 不会每个文件起一次 PowerShell，也不需要 Python/Node 运行时。
 - **单文件，36 个类型化工具**：14 个只读文件/搜索工具 + 22 个主机侧工具（`run`、`write`、注册表、服务、TCP 端口表、事件日志、窗口、剪贴板、截图、计划任务、后台任务、重启应用）。
 - **为 Agent 设计**：TAB/JSON/JSONL/TSV 输出、稳定退出码、`batch`、可取消调用、2 MiB 结果上限、`--budget`/`--state` 断点续扫，以及 PID 复用安全的 job/restart 处理。
 
