@@ -12,8 +12,16 @@
        backed up first; other MCP servers are left untouched, and an existing
        [mcp_servers.ff] table is updated in place while preserving its extra keys).
 
-    Requires Python 3.11+ (sqlite3 + tomllib) for the Codex/CC Switch steps.
-    CC Switch registration is mandatory unless -SkipCcSwitch is passed.
+    A harness that is not installed is skipped with a notice and exit code 0:
+    no Claude Desktop config dir, no ~\.codex and no CC Switch database are not
+    errors. Explicit paths (-ClaudeConfig, -CodexConfig, -CcSwitchDb) must exist,
+    and a target that exists but cannot be updated (bad schema, failed write or
+    read-back) is always an error. Pass -RequireClaude / -RequireCodex /
+    -RequireCcSwitch (or -Strict for all three) to fail when the harness is
+    missing, or -PromptMissing to be asked "Skip? [Y/n]" (default Y) instead.
+
+    Python 3.11+ (sqlite3 + tomllib) is needed only for steps that actually edit
+    Codex or CC Switch; when both are absent or skipped, Python is not required.
 
     Restart Claude Desktop / Codex afterwards to load the server.
 
@@ -24,11 +32,37 @@
     Never run cargo; fail if -Exe is not given and no installed copy exists.
 
 .PARAMETER SkipCcSwitch
-    Explicitly skip CC Switch registration (by default a missing database/Python is an error).
+    Explicitly skip CC Switch registration.
 
 .PARAMETER CcSwitchDb
     Path to CC Switch's SQLite database (default: %USERPROFILE%\.cc-switch\cc-switch.db).
     The database must contain mcp_servers with an enabled_codex column.
+    When passed explicitly the file must already exist.
+
+.PARAMETER ClaudeConfig
+    Path to Claude Desktop's claude_desktop_config.json. When passed explicitly
+    the file must already exist. Without it the standard locations are probed and
+    a missing Claude Desktop installation is skipped.
+
+.PARAMETER CodexConfig
+    Path to Codex's config.toml (default: %USERPROFILE%\.codex\config.toml).
+    When passed explicitly the file or its directory must exist.
+
+.PARAMETER RequireClaude
+    Fail instead of skipping when Claude Desktop is not found.
+
+.PARAMETER RequireCodex
+    Fail instead of skipping when Codex (~\.codex) is not found.
+
+.PARAMETER RequireCcSwitch
+    Fail instead of skipping when CC Switch's database is not found.
+
+.PARAMETER Strict
+    Shorthand for -RequireClaude -RequireCodex -RequireCcSwitch.
+
+.PARAMETER PromptMissing
+    When a harness is missing, ask "Skip? [Y/n]" (default Y) instead of
+    skipping silently. Never prompts unless this switch is passed.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1 -Exe .\target\x86_64-pc-windows-msvc\release\ffr.exe -SkipCodex
@@ -43,10 +77,23 @@ param(
     [switch]$SkipCodex,
     [switch]$SkipPath,
     [switch]$SkipCcSwitch,
-    [string]$CcSwitchDb = ''
+    [string]$CcSwitchDb = '',
+    [switch]$RequireClaude,
+    [switch]$RequireCodex,
+    [switch]$RequireCcSwitch,
+    [switch]$Strict,
+    [switch]$PromptMissing
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Strict) {
+    $RequireClaude = $true
+    $RequireCodex = $true
+    $RequireCcSwitch = $true
+}
+if ($SkipClaude -and $RequireClaude) { throw 'Parameters -SkipClaude and -RequireClaude are mutually exclusive.' }
+if ($SkipCodex -and $RequireCodex) { throw 'Parameters -SkipCodex and -RequireCodex are mutually exclusive.' }
+if ($SkipCcSwitch -and $RequireCcSwitch) { throw 'Parameters -SkipCcSwitch and -RequireCcSwitch are mutually exclusive.' }
 
 # Windows PowerShell 5.1 can inherit PowerShell 7's PSModulePath from CI/agent shells,
 # which breaks autoloading of its own built-in modules (e.g. Get-FileHash).
@@ -58,6 +105,16 @@ if ($env:PSModulePath -notlike ($psHomeModules + '*')) {
 Import-Module -Name ($psHomeModules + '\Microsoft.PowerShell.Utility') -Force -ErrorAction SilentlyContinue
 
 function Say([string]$m) { Write-Host "[ffr] $m" }
+
+function Confirm-SkipMissing([string]$What, [string]$Detail) {
+    # Only -PromptMissing asks; Enter, EOF or anything starting with Y skips (default Y).
+    if (-not $PromptMissing) { return $true }
+    Write-Host -NoNewline "$What not found ($Detail). Skip? [Y/n] "
+    $ans = Read-Host
+    if ($null -eq $ans) { return $true }
+    $a = $ans.Trim()
+    return ($a -eq '' -or $a -match '^[Yy]')
+}
 
 function Get-FfrVersion([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -113,7 +170,7 @@ function Get-InstallerPython {
             return $cmd.Source
         }
     }
-    throw 'No working Python 3.11+ (sqlite3 + tomllib) found; required for TOML-safe Codex config updates and CC Switch registration. Install Python 3.11+, or pass -SkipCodex / -SkipCcSwitch explicitly.'
+    throw 'No working Python 3.11+ (sqlite3 + tomllib) found; it is required to update an existing Codex config or CC Switch database. Install Python 3.11+, or pass -SkipCodex / -SkipCcSwitch to skip those steps.'
 }
 
 $script:HelperExitCode = 1
@@ -196,14 +253,31 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 # ---- 3. Claude Desktop config -------------------------------------------------
 if (-not $SkipClaude) {
     $cc = $ClaudeConfig
-    if (-not $cc) {
+    if ($cc) {
+        if (-not (Test-Path -LiteralPath $cc -PathType Leaf)) {
+            throw "Claude config not found: $cc (explicit -ClaudeConfig must point to an existing file)"
+        }
+    } else {
+        $roamingDir = Join-Path $env:APPDATA 'Claude'
+        $localDir = Join-Path $env:LOCALAPPDATA 'Claude'
         $cands = @(
-            (Join-Path $env:APPDATA 'Claude\claude_desktop_config.json'),
-            (Join-Path $env:LOCALAPPDATA 'Claude\claude_desktop_config.json')
+            (Join-Path $roamingDir 'claude_desktop_config.json'),
+            (Join-Path $localDir 'claude_desktop_config.json')
         )
-        $cc = $cands | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-        if (-not $cc) { $cc = $cands[0] }  # create the standard location
+        $cc = $cands | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $cc) {
+            if (Test-Path -LiteralPath $roamingDir -PathType Container) { $cc = $cands[0] }
+            elseif (Test-Path -LiteralPath $localDir -PathType Container) { $cc = $cands[1] }
+        }
+        if (-not $cc) {
+            $why = "Claude Desktop not found (no $roamingDir or $localDir)"
+            if ($RequireClaude) { throw "$why; -RequireClaude makes registration mandatory (pass -SkipClaude to skip explicitly)." }
+            if (-not (Confirm-SkipMissing 'Claude Desktop' "$roamingDir / $localDir")) { throw $why }
+            Say "Claude Desktop not found - skipped ($roamingDir or $localDir missing; pass -RequireClaude to make this an error)"
+        }
     }
+}
+if (-not $SkipClaude -and $cc) {
     $cfg = $null
     if (Test-Path -LiteralPath $cc) {
         Backup-FileUnique $cc
@@ -252,38 +326,51 @@ if (-not $SkipClaude) {
 # ---- 4. Codex config ----------------------------------------------------------
 if (-not $SkipCodex) {
     $cx = $CodexConfig
+    $explicitCodex = [bool]$CodexConfig
     if (-not $cx) { $cx = Join-Path $env:USERPROFILE '.codex\config.toml' }
     $cxDir = Split-Path -Parent $cx
-    if ((Test-Path -LiteralPath $cx) -or (Test-Path -LiteralPath $cxDir)) {
+    $cxFound = (Test-Path -LiteralPath $cx -PathType Leaf) -or (Test-Path -LiteralPath $cxDir -PathType Container)
+    if (-not $cxFound) {
+        if ($explicitCodex) { throw "Codex config not found: $cx (explicit -CodexConfig must point to an existing file or an existing directory)" }
+        $why = "Codex not found (no $cxDir)"
+        if ($RequireCodex) { throw "$why; -RequireCodex makes registration mandatory (pass -SkipCodex to skip explicitly)." }
+        if (-not (Confirm-SkipMissing 'Codex' $cxDir)) { throw $why }
+        Say "Codex not found - skipped (no $cxDir; pass -RequireCodex to make this an error); see README for the TOML snippet."
+    } else {
         $helper = Join-Path $repo 'install_helper.py'
         if (-not (Test-Path -LiteralPath $helper)) { throw "Installer helper not found: $helper" }
-        if (Test-Path -LiteralPath $cx) { Backup-FileUnique $cx }
+        if (Test-Path -LiteralPath $cx -PathType Leaf) { Backup-FileUnique $cx }
         $hargs = @($helper, 'codex', $cx, $dest)
         $helperOut = @(Invoke-InstallerPythonHelper -HelperArgs $hargs)
         if ($script:HelperExitCode -ne 0) { throw "Codex config update failed for $cx" }
         Say "Codex config $(($helperOut -join '')) and verified: $cx  (restart Codex to load)"
-    } else {
-        Say "Codex not found (no $cxDir) - skipped; see README for the TOML snippet."
     }
 }
 
 # ---- 5. CC Switch registration ------------------------------------------------
-# Local convention: every MCP server is listed in both Codex and CC Switch, with
-# enabled_codex = 1. A missing database/Python/column is an error by default;
-# only an explicit -SkipCcSwitch bypasses this step. The helper upserts just the
-# ff row (preserving existing enabled flags and other rows) and verifies read-back.
+# Upserts the ff row in CC Switch's mcp_servers table (enabled_codex = 1),
+# preserving existing flags and other rows, and verifies read-back. A database
+# that exists but cannot be updated (no enabled_codex column, locked, bad
+# read-back) is always an error. A missing database is skipped with a notice
+# unless it was passed explicitly with -CcSwitchDb or -RequireCcSwitch is set.
 if (-not $SkipCcSwitch) {
+    $explicitDb = [bool]$CcSwitchDb
     $db = $CcSwitchDb
     if (-not $db) { $db = Join-Path $env:USERPROFILE '.cc-switch\cc-switch.db' }
-    if (-not (Test-Path -LiteralPath $db)) {
-        throw "CC Switch database not found: $db (policy requires Codex + CC Switch registration with enabled_codex=1; pass -SkipCcSwitch to skip explicitly)"
+    if (-not (Test-Path -LiteralPath $db -PathType Leaf)) {
+        $why = "CC Switch database not found: $db"
+        if ($explicitDb) { throw "$why (explicit -CcSwitchDb must point to an existing file)" }
+        if ($RequireCcSwitch) { throw "$why; -RequireCcSwitch makes registration mandatory (pass -SkipCcSwitch to skip explicitly)." }
+        if (-not (Confirm-SkipMissing 'CC Switch' $db)) { throw $why }
+        Say "CC Switch not found - skipped ($db; pass -RequireCcSwitch to make this an error)"
+    } else {
+        $helper = Join-Path $repo 'install_helper.py'
+        if (-not (Test-Path -LiteralPath $helper)) { throw "Installer helper not found: $helper" }
+        $cargs = @($helper, 'ccswitch', $db, $dest)
+        $null = @(Invoke-InstallerPythonHelper -HelperArgs $cargs)
+        if ($script:HelperExitCode -ne 0) { throw "CC Switch registration failed for $db" }
+        Say "CC Switch updated and verified: $db  (ff -> $dest; enabled_codex = 1)"
     }
-    $helper = Join-Path $repo 'install_helper.py'
-    if (-not (Test-Path -LiteralPath $helper)) { throw "Installer helper not found: $helper" }
-    $cargs = @($helper, 'ccswitch', $db, $dest)
-    $null = @(Invoke-InstallerPythonHelper -HelperArgs $cargs)
-    if ($script:HelperExitCode -ne 0) { throw "CC Switch registration failed for $db" }
-    Say "CC Switch updated and verified: $db  (ff -> $dest; enabled_codex = 1)"
 }
 
 Say 'done. Restart Claude Desktop / Codex / CC Switch to load the ff MCP server.'

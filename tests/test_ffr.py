@@ -1163,7 +1163,7 @@ def main():
                              "-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst3"),
                              "-SkipClaude", "-SkipCodex", "-SkipPath", "-CcSwitchDb", missing_db],
                             capture_output=True, text=True, timeout=120, env=inst_env)
-    check("install.ps1 missing CC Switch DB fails by default",
+    check("install.ps1 explicit missing -CcSwitchDb fails",
           p_miss.returncode != 0 and "CC Switch database not found" in (p_miss.stdout + p_miss.stderr),
           (p_miss.returncode, p_miss.stdout[-160:], p_miss.stderr[-160:]))
     p_skip = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1,
@@ -1184,6 +1184,91 @@ def main():
     check("install.ps1 CC Switch schema without enabled_codex fails",
           p_bad.returncode != 0 and "enabled_codex" in (p_bad.stdout + p_bad.stderr),
           (p_bad.returncode, p_bad.stdout[-160:], p_bad.stderr[-220:]))
+
+    # ---------- install.ps1: missing harness skipped by default; opt-in strict/prompt ----------
+    # Isolated HOME/APPDATA with no Claude dir, no ~/.codex and no ~/.cc-switch, plus a PATH
+    # whose python shims always fail: a plain install must succeed without any harness or Python.
+    nohome = os.path.join(inst_root, "nohome")
+    noapp = os.path.join(inst_root, "noappdata")
+    nolocal = os.path.join(inst_root, "nolocalappdata")
+    nopy = os.path.join(inst_root, "nopy")
+    for _d in (nohome, noapp, nolocal, nopy):
+        os.makedirs(_d, exist_ok=True)
+    for _n in ("python.cmd", "python3.cmd", "py.cmd"):
+        with open(os.path.join(nopy, _n), "w", encoding="ascii", newline="") as _f:
+            _f.write("@exit /b 1\r\n")
+    bare_env = dict(inst_env)
+    bare_env["USERPROFILE"] = nohome
+    bare_env["APPDATA"] = noapp
+    bare_env["LOCALAPPDATA"] = nolocal
+    bare_env["PATH"] = nopy
+
+    def _ps(args, env=None, stdin=None):
+        return subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", install_ps1] + args,
+                              capture_output=True, text=True, timeout=120, env=env or inst_env,
+                              input=stdin)
+
+    p_none = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_noharness"), "-SkipPath"], bare_env)
+    none_out = p_none.stdout + p_none.stderr
+    check("install.ps1 skips missing Claude/Codex/CC Switch with exit 0 (no Python needed)",
+          p_none.returncode == 0
+          and "Claude Desktop not found - skipped" in none_out
+          and "Codex not found - skipped" in none_out
+          and "CC Switch not found - skipped" in none_out
+          and not os.path.exists(os.path.join(noapp, "Claude"))
+          and not os.path.exists(os.path.join(nohome, ".codex"))
+          and not os.path.exists(os.path.join(nohome, ".cc-switch")),
+          (p_none.returncode, none_out[-400:]))
+
+    p_req = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_req"), "-SkipPath",
+                 "-SkipClaude", "-SkipCodex", "-RequireCcSwitch"], bare_env)
+    check("install.ps1 -RequireCcSwitch fails when CC Switch is missing",
+          p_req.returncode != 0 and "CC Switch database not found" in (p_req.stdout + p_req.stderr)
+          and "-RequireCcSwitch" in (p_req.stdout + p_req.stderr),
+          (p_req.returncode, (p_req.stdout + p_req.stderr)[-260:]))
+
+    p_reqx = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_reqx"), "-SkipPath",
+                  "-SkipClaude", "-RequireCodex"], bare_env)
+    check("install.ps1 -RequireCodex fails when Codex is missing",
+          p_reqx.returncode != 0 and "Codex not found" in (p_reqx.stdout + p_reqx.stderr)
+          and "-RequireCodex" in (p_reqx.stdout + p_reqx.stderr),
+          (p_reqx.returncode, (p_reqx.stdout + p_reqx.stderr)[-260:]))
+
+    p_strict = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_strict"), "-SkipPath", "-Strict"], bare_env)
+    check("install.ps1 -Strict fails when harnesses are missing",
+          p_strict.returncode != 0 and "Claude Desktop not found" in (p_strict.stdout + p_strict.stderr),
+          (p_strict.returncode, (p_strict.stdout + p_strict.stderr)[-260:]))
+
+    p_prompt_no = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_prompt_no"), "-SkipPath",
+                       "-SkipClaude", "-SkipCodex", "-PromptMissing"], bare_env, stdin="n\n")
+    check("install.ps1 -PromptMissing answering n fails on missing CC Switch",
+          p_prompt_no.returncode != 0 and "CC Switch database not found" in (p_prompt_no.stdout + p_prompt_no.stderr)
+          and "Skip? [Y/n]" in (p_prompt_no.stdout + p_prompt_no.stderr),
+          (p_prompt_no.returncode, (p_prompt_no.stdout + p_prompt_no.stderr)[-260:]))
+
+    p_prompt_yes = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_prompt_yes"), "-SkipPath",
+                        "-SkipClaude", "-SkipCodex", "-PromptMissing"], bare_env, stdin="\n")
+    check("install.ps1 -PromptMissing defaults to skip on Enter",
+          p_prompt_yes.returncode == 0 and "CC Switch not found - skipped" in (p_prompt_yes.stdout + p_prompt_yes.stderr),
+          (p_prompt_yes.returncode, (p_prompt_yes.stdout + p_prompt_yes.stderr)[-260:]))
+
+    p_cl = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_explicit_claude"), "-SkipPath",
+                "-SkipCodex", "-SkipCcSwitch", "-ClaudeConfig", os.path.join(inst_root, "no_such_claude.json")], bare_env)
+    check("install.ps1 explicit missing -ClaudeConfig fails",
+          p_cl.returncode != 0 and "Claude config not found" in (p_cl.stdout + p_cl.stderr),
+          (p_cl.returncode, (p_cl.stdout + p_cl.stderr)[-260:]))
+
+    p_cx = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_explicit_codex"), "-SkipPath",
+                "-SkipClaude", "-SkipCcSwitch", "-CodexConfig", os.path.join(inst_root, "no_such_dir", "config.toml")], bare_env)
+    check("install.ps1 explicit -CodexConfig in missing directory fails",
+          p_cx.returncode != 0 and "Codex config not found" in (p_cx.stdout + p_cx.stderr),
+          (p_cx.returncode, (p_cx.stdout + p_cx.stderr)[-260:]))
+
+    p_nopy = _ps(["-Exe", EXE, "-InstallDir", os.path.join(inst_root, "inst_nopy"), "-SkipPath",
+                  "-SkipCcSwitch", "-ClaudeConfig", iclaude, "-CodexConfig", icodex], bare_env)
+    check("install.ps1 existing Codex config without Python 3.11+ fails",
+          p_nopy.returncode != 0 and "No working Python 3.11+" in (p_nopy.stdout + p_nopy.stderr),
+          (p_nopy.returncode, (p_nopy.stdout + p_nopy.stderr)[-260:]))
 
     fake_exe = os.path.join(inst_root, "notffr.exe")
     shutil.copyfile(r"C:\Windows\System32\ping.exe", fake_exe)

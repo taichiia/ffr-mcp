@@ -47,7 +47,7 @@
 
 3. **重启应用并提问。** 例如：*“用 ff 看看 C:\logs 里什么占了磁盘，并列出最大的文件。”*
 
-`ffr.exe` 本体不需要 Rust、Python、Node 或任何运行时。想用安装器把它复制到 `%LOCALAPPDATA%\Programs\ffr`、更新 `PATH` 并自动配置 Claude Desktop、Codex 和 CC Switch？请看下文的 **一键部署（Windows）**（Codex/CC Switch 步骤需要 Python 3.11+）。
+`ffr.exe` 本体不需要 Rust、Python、Node 或任何运行时。想用安装器把它复制到 `%LOCALAPPDATA%\Programs\ffr`、更新 `PATH` 并自动配置 Claude Desktop、Codex 和 CC Switch？请看下文的 **一键部署（Windows）**（未安装的 harness 会自动跳过；只有当 Codex/CC Switch 目标存在时才需要 Python 3.11+）。
 
 ## 性能与效率
 
@@ -128,13 +128,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 1. 需要时用 `cargo build --locked --release` 构建 `ffr.exe`，或复用已有二进制/已安装副本（两者都会运行 `--version` 校验：退出码 0 且输出 `ff <版本>`），
 2. 安装到 `%LOCALAPPDATA%\Programs\ffr\ffr.exe`（复制后校验 SHA-256）并把该目录加进用户 PATH，
-3. 把 `ff` MCP 服务器注册进 Claude Desktop 的 `claude_desktop_config.json`、Codex 的 `~/.codex/config.toml`（由 `install_helper.py` 按 TOML 顶层表扫描并就地替换，随后用 `tomllib` 重新解析校验）以及 CC Switch 的 `mcp_servers` 表（`enabled_codex = 1`；默认必须成功，缺少数据库/Python/`enabled_codex` 列都会报错，仅 `-SkipCcSwitch` 可显式跳过）。已有文件先备份为 `*.bak-<时间戳>`（重名时加唯一后缀）；已有的 `[mcp_servers.ff]` 表就地更新（保留额外键、子表和注释）；其它 MCP 服务器和 CC Switch 行不动。
+3. 把 `ff` MCP 服务器注册进 Claude Desktop 的 `claude_desktop_config.json`、Codex 的 `~/.codex/config.toml`（由 `install_helper.py` 按 TOML 顶层表扫描并就地替换，随后用 `tomllib` 重新解析校验）以及 CC Switch 的 `mcp_servers` 表（`enabled_codex = 1`）。没安装的 harness（没有 Claude Desktop 配置目录、没有 `~/.codex`、没有 `~/.cc-switch/cc-switch.db`）会打印 `... not found - skipped` 提示后跳过，安装器仍以退出码 0 结束；目标存在但更新失败（缺 `enabled_codex` 列、写入或回读校验失败）仍一律报错；显式传入的 `-ClaudeConfig` / `-CodexConfig` / `-CcSwitchDb` 路径必须已存在。传 `-RequireClaude` / `-RequireCodex` / `-RequireCcSwitch`（或 `-Strict` 一次全开）可把"缺失"恢复为报错，传 `-PromptMissing` 则改为询问 `Skip? [Y/n]`（默认 Y）。已有文件先备份为 `*.bak-<时间戳>`（重名时加唯一后缀）；已有的 `[mcp_servers.ff]` 表就地更新（保留额外键、子表和注释）；其它 MCP 服务器和 CC Switch 行不动。
 
-Codex / CC Switch 步骤需要 Python 3.11+（含 `sqlite3` 与 `tomllib`）。
+Python 3.11+（含 `sqlite3` 与 `tomllib`）只在确实需要编辑 Codex 配置或 CC Switch 数据库时才要求 —— 两者都不存在或被跳过时，安装器根本不会去找 Python。目标存在但缺少 Python 时会报错，并提示安装 Python 3.11+ 或传 `-SkipCodex` / `-SkipCcSwitch`。
 
 完成后重启 Claude Desktop / Codex / CC Switch 即可加载。
 
-参数：`-Exe <路径>`（用指定二进制）、`-NoBuild`、`-SkipClaude`、`-SkipCodex`、`-SkipCcSwitch`、`-SkipPath`、`-InstallDir <目录>`、`-ClaudeConfig <文件>`、`-CodexConfig <文件>`、`-CcSwitchDb <文件>`。
+参数：`-Exe <路径>`（用指定二进制）、`-NoBuild`、`-SkipClaude`、`-SkipCodex`、`-SkipCcSwitch`、`-SkipPath`、`-InstallDir <目录>`、`-ClaudeConfig <文件>`、`-CodexConfig <文件>`、`-CcSwitchDb <文件>`、`-RequireClaude`、`-RequireCodex`、`-RequireCcSwitch`、`-Strict`、`-PromptMissing`。
 
 ### 部署提示词（直接发给你的 AI）
 
@@ -149,6 +149,7 @@ Codex / CC Switch 步骤需要 Python 3.11+（含 `sqlite3` 与 `tomllib`）。
    它会装到 %LOCALAPPDATA%\Programs\ffr\ffr.exe、加入 PATH，并把 "ff" 服务器合并进
    Claude Desktop 的 claude_desktop_config.json、~\.codex\config.toml 以及 CC Switch 的
    mcp_servers 表（已有配置先备份；已有的 [mcp_servers.ff] 块会更新为新路径；不要删除或改动其它 MCP 服务器）。
+   没安装的 harness 会打印提示后跳过（退出码 0）；要三个都强制存在就加 -Strict。
 4. 验证安装输出显示 "ff 3.4.0-rust"（& "$env:LOCALAPPDATA\Programs\ffr\ffr.exe" --version），
    并且配置里出现 mcpServers.ff / [mcp_servers.ff]，command 指向 …\ffr.exe、args 为 ["mcp"]
    （CC Switch 中 ff 也已对 Codex 启用）。
@@ -329,7 +330,7 @@ v3.3.1 基准的代表性结果（上图 42 个场景；中位墙钟时间，Win
 - MCP stdio 限制：请求行 ≤ 1 MiB、结果文本 ≤ 2 MiB（附截断标记）、`batch` ≤ 32 个调用（共享 2 MiB 预算）、`tools/call` 并发 ≤ 8；`notifications/cancelled` 可中止运行中的 `watch`/`run`。
 - `grep` 不使用 mmap（流式/直接读取），日志被其它进程轮转或截断时不会触发 `EXCEPTION_IN_PAGE_ERROR` 拖垮服务器。
 - `run` 与 `fetch`（stdout 与 `out=FILE` 两种模式）的子进程都放进配置了 `KILL_ON_JOB_CLOSE` 的 Job Object；fetch 的 curl 在取消时被终止（Job 分配失败时回退为直接按 PID 终止）；关闭 MCP stdin 会取消在途工具并最多等待 1 秒，随后直接退出（Job 句柄关闭即杀掉子进程树），卡住的工具不会无限阻塞关停，也不会留下孤儿子进程。
-- `install.ps1` 会校验每个复用的/安装的二进制（`--version` 退出码 0 且输出 `ff <版本>`），复制后比对 SHA-256；备份名加唯一后缀；PATH 插入做大小写/引号规范化并限制长度；校验 Claude JSON 结构与 Python 探测（3.11+、`tomllib`、`sqlite3`、`py -3` 候选）。不对 TOML 做正则替换：`install_helper.py` 跳过字符串/注释识别真正的顶层表，只就地更新 `[mcp_servers.ff]` 表（保留额外键、子表和注释），重解析并比对其它配置未变后原子写入。默认缺少 CC Switch 数据库、Python 3.11+ 或 `enabled_codex` 列会失败；只有 `-SkipCcSwitch` 明确跳过。
+- `install.ps1` 会校验每个复用的/安装的二进制（`--version` 退出码 0 且输出 `ff <版本>`），复制后比对 SHA-256；备份名加唯一后缀；PATH 插入做大小写/引号规范化并限制长度；校验 Claude JSON 结构与 Python 探测（3.11+、`tomllib`、`sqlite3`、`py -3` 候选）。不对 TOML 做正则替换：`install_helper.py` 跳过字符串/注释识别真正的顶层表，只就地更新 `[mcp_servers.ff]` 表（保留额外键、子表和注释），重解析并比对其它配置未变后原子写入。没安装的 harness（无 Claude Desktop 目录、无 `~/.codex`、无 CC Switch 数据库）默认跳过并打印提示、退出码 0，且不需要 Python；显式 `-ClaudeConfig`/`-CodexConfig`/`-CcSwitchDb` 路径必须存在；目标存在但无法更新（缺 `enabled_codex` 列、需要编辑却缺 Python 3.11+、回读校验失败）仍是错误；`-RequireClaude`/`-RequireCodex`/`-RequireCcSwitch`/`-Strict` 恢复为缺失即报错，`-PromptMissing` 则询问 `Skip? [Y/n]`（默认 Y）。
 
 ## 测试
 
@@ -337,7 +338,7 @@ v3.3.1 基准的代表性结果（上图 42 个场景；中位墙钟时间，Win
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-137 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、转义工具名的批量预算、异步 `watch`、`watch`/`run`/`fetch` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程或挂起的 `fetch`（stdout 与 `out=FILE` 两种模式）、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块、不限模式与超大/非有限上限拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛与 CC Switch 写入/默认失败校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。第 7 轮回归还覆盖 state 文件拒绝/魔数 + 暂停续扫、write 缺 `--new` 与原子替换、超长行/tail 边界和负数选择器、设备路径拒绝、`run` max_bytes=0 与提权 helper 直传 argv/env/cwd、eventlog max 边界、index 拒绝非索引、WAL 附属文件规避、query 超时/取值上限/limit 截断、fetch `-q` 忽略 `.curlrc`、MCP 取消失控 query 与 `run` 子进程树、job 后代树终止、restart 关键进程拒绝、grep >32 MB 二进制字面量 `-i`、glob 字符类，以及安装器保留 Codex 额外键与拒绝无效 exe。性能优化回归还覆盖 `grep -i` 字面量跨块边界与大小写混合、多文件并行池（`--files-only`、`--max`、无匹配）、`find --limit` 截断、`du` 并行目录汇总，以及 `svc` 默认与 `--full`（CLI 与 MCP）。自更新回归覆盖 `update --status`/`--auto on|off`、清单 check、apply（备份+替换）、已是最新时的无操作与 `--force`、SHA-256 不匹配中止、`--sigstore` 门槛（缺少签名包 / 缺少 cosign）、MCP `update` 工具以及后台检查线程。需要 Windows 桌面会话，不需要管理员。
+146 项检查：MCP 协议协商 / 工具 schema / stdin 防护，MCP 加固（超长请求行、结果/批量字节上限、大批量截断后仍是合法 JSON 且带 `truncated` 标志、转义工具名的批量预算、异步 `watch`、`watch`/`run`/`fetch` 的 `notifications/cancelled` 取消、stdin EOF 清理且不遗留 `run` 子进程或挂起的 `fetch`（stdout 与 `out=FILE` 两种模式）、流式 `fetch`），文件系统安全回归（字节级补丁、mv 覆盖防护、cp 自包含、job PID 复用防护、流式日志），cwd 劫持，grep 边界/空模式、>32 MB 二进制跨块、不限模式与超大/非有限上限拒绝回归，query 只读（ATTACH / VACUUM INTO）、run 进程树超时、restart 创建时间校验、时间格式化与 `--since` 解析、install.ps1 的 TOML 安全收敛、CC Switch 写入、缺失 harness 默认跳过（无需 Python）、`-Require*` / `-Strict` / `-PromptMissing` 与显式路径校验，以及 FFI 冒烟（sysinfo、svc、net、eventlog、handles、reg）。第 7 轮回归还覆盖 state 文件拒绝/魔数 + 暂停续扫、write 缺 `--new` 与原子替换、超长行/tail 边界和负数选择器、设备路径拒绝、`run` max_bytes=0 与提权 helper 直传 argv/env/cwd、eventlog max 边界、index 拒绝非索引、WAL 附属文件规避、query 超时/取值上限/limit 截断、fetch `-q` 忽略 `.curlrc`、MCP 取消失控 query 与 `run` 子进程树、job 后代树终止、restart 关键进程拒绝、grep >32 MB 二进制字面量 `-i`、glob 字符类，以及安装器保留 Codex 额外键与拒绝无效 exe。性能优化回归还覆盖 `grep -i` 字面量跨块边界与大小写混合、多文件并行池（`--files-only`、`--max`、无匹配）、`find --limit` 截断、`du` 并行目录汇总，以及 `svc` 默认与 `--full`（CLI 与 MCP）。自更新回归覆盖 `update --status`/`--auto on|off`、清单 check、apply（备份+替换）、已是最新时的无操作与 `--force`、SHA-256 不匹配中止、`--sigstore` 门槛（缺少签名包 / 缺少 cosign）、MCP `update` 工具以及后台检查线程。需要 Windows 桌面会话，不需要管理员。
 
 ## 关键词 / Topics
 
