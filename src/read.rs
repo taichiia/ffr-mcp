@@ -10,27 +10,11 @@ const LINE_LIMIT: usize = 4 * 1024 * 1024;
 const TAIL_CHUNK_START: usize = 64 * 1024;
 const TAIL_WINDOW_MAX: usize = 8 * 1024 * 1024;
 
-fn split_lines_ref(text: &str) -> Vec<&str> {
-    // close to Python str.splitlines() for \n / \r\n (and lone \r) input
-    let mut out: Vec<&str> = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'\n' || c == b'\r' {
-            out.push(&text[start..i]);
-            if c == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 1;
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < bytes.len() {
-        out.push(&text[start..]);
-    }
-    out
+// Offsets just after each LF, CRLF or lone CR. Keep empty lines intact.
+fn tail_line_ends(bytes: &[u8]) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    memchr::memchr2_iter(b'\r', b'\n', bytes)
+        .filter(move |&i| !bytes[i..].starts_with(b"\r\n"))
+        .map(|i| i + 1)
 }
 
 fn line_string(raw: &[u8], truncated: bool) -> String {
@@ -63,6 +47,13 @@ fn emit_tail_line(out: &mut dyn std::io::Write, s: &str, number: bool) {
     }
 }
 
+fn initial_tail_window(size: usize, tailn: usize) -> usize {
+    tailn
+        .saturating_mul(128)
+        .clamp(TAIL_CHUNK_START, TAIL_WINDOW_MAX)
+        .min(size)
+}
+
 fn tail_large(p: &Path, path_s: &str, tailn: usize, number: bool, cx: &mut Ctx) -> CmdResult {
     let size = match fs::metadata(p) {
         Ok(m) => m.len() as usize,
@@ -72,105 +63,78 @@ fn tail_large(p: &Path, path_s: &str, tailn: usize, number: bool, cx: &mut Ctx) 
         Ok(f) => f,
         Err(e) => return Err(format!("ff read: {}", py_oserr(&e, path_s))),
     };
-    // fast path: scan backwards in chunks that never exceed TAIL_WINDOW_MAX.
-    let mut chunk = std::cmp::min(
-        size,
-        std::cmp::max(TAIL_CHUNK_START, tailn.saturating_mul(128)),
-    );
-    let mut found: Option<(String, usize)> = None;
-    loop {
+    let mut read_at = |offset: usize, bytes: &mut [u8]| {
+        f.seek(SeekFrom::Start(offset as u64))
+            .and_then(|_| f.read_exact(bytes))
+            .map_err(|e| format!("ff read: {}", py_oserr(&e, path_s)))
+    };
+    // Find the start of the requested tail, reusing one bounded window.
+    let mut buf = vec![0u8; initial_tail_window(size, tailn)];
+    let mut pos = size;
+    let mut remaining = tailn;
+    let mut window = 'search: loop {
         if crate::mcp::cancel_requested() {
             return Ok(1);
         }
-        if let Err(e) = f.seek(SeekFrom::Start(size.saturating_sub(chunk) as u64)) {
-            return Err(format!("ff read: {}", py_oserr(&e, path_s)));
-        }
-        let mut buf = vec![0u8; chunk];
-        if let Err(e) = f.read_exact(&mut buf) {
-            return Err(format!("ff read: {}", py_oserr(&e, path_s)));
-        }
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        let mut lines: Vec<String> = split_lines_ref(&text)
-            .into_iter()
-            .map(|s| s.to_string())
-            .collect();
-        if chunk == size {
-            found = Some((lines.join("\n"), chunk));
-            break;
-        }
-        // The first line in the window is usually partial; it only counts as a
-        // complete line when the window starts at byte 0.
-        let complete = lines.len().saturating_sub(1);
-        if complete >= tailn || chunk >= TAIL_WINDOW_MAX {
-            // Keep the last tailn complete lines (drop the partial first one).
-            if !lines.is_empty() {
-                lines.remove(0);
+        let n = pos.min(buf.len());
+        let start = pos - n;
+        read_at(start, &mut buf[..n])?;
+        // Leave a leading LF for the preceding window in case it follows CR.
+        let skip = usize::from(start > 0 && buf[0] == b'\n');
+        for end in tail_line_ends(&buf[..n]).rev() {
+            if end <= skip || start + end == size {
+                continue;
             }
-            found = Some((lines.join("\n"), chunk));
-            break;
-        }
-        let next = chunk.saturating_mul(2).min(TAIL_WINDOW_MAX).min(size);
-        if next == chunk {
-            break;
-        }
-        chunk = next;
-    }
-    if let Some((joined, used)) = found {
-        let lines: Vec<&str> = split_lines_ref(&joined);
-        let enough = used == size
-            || lines.len() >= tailn
-            || crate::mcp::cancel_requested()
-            || used >= TAIL_WINDOW_MAX;
-        if enough && !crate::mcp::cancel_requested() {
-            // If the window did not reach byte 0, it may still contain a partial
-            // first line; when enough complete lines exist we already dropped it.
-            // If the file is smaller than the requested line count within a capped
-            // window, fall through to the forward pass below.
-            if used == size {
-                let take = std::cmp::min(tailn, lines.len());
-                let out = &mut *cx.out;
-                for s in &lines[lines.len() - take..] {
-                    emit_tail_line(out, s, number);
-                }
-                return Ok(0);
-            }
-            if lines.len() >= tailn {
-                let take = std::cmp::min(tailn, lines.len());
-                let out = &mut *cx.out;
-                for s in &lines[lines.len() - take..] {
-                    emit_tail_line(out, s, number);
-                }
-                return Ok(0);
+            remaining -= 1;
+            if remaining == 0 {
+                break 'search end..n;
             }
         }
-    }
-    if crate::mcp::cancel_requested() {
-        return Ok(1);
-    }
-    // Fallback: forward streaming pass with bounded per-line buffers; retains
-    // only the last `tailn` lines (memory proportional to requested output).
-    drop(f);
-    let f = match fs::File::open(p) {
-        Ok(f) => f,
-        Err(e) => return Err(format!("ff read: {}", py_oserr(&e, path_s))),
+        if start == 0 {
+            break 0..n;
+        }
+        pos = start + skip;
     };
-    let mut br = BufReader::with_capacity(1 << 16, f);
-    let mut raw: Vec<u8> = Vec::new();
-    let mut buf: VecDeque<String> = VecDeque::new();
-    while let Some(s) = next_line(&mut br, &mut raw) {
-        if tailn == 0 {
-            continue;
+
+    // Stream forward from the selected byte, retaining at most one capped line.
+    let mut raw = Vec::new();
+    let mut truncated = false;
+    loop {
+        let bytes = &buf[window];
+        let mut start = 0;
+        for end in tail_line_ends(bytes).chain([bytes.len()]) {
+            if end == start {
+                break;
+            }
+            let part = &bytes[start..end];
+            let keep = part.len().min(LINE_LIMIT - raw.len());
+            raw.extend_from_slice(&part[..keep]);
+            truncated |= keep < part.len();
+            start = end;
+            if pos == size || matches!(bytes[end - 1], b'\n' | b'\r') {
+                if crate::mcp::cancel_requested() {
+                    return Ok(1);
+                }
+                emit_tail_line(cx.out, &line_string(&raw, truncated), number);
+                raw.clear();
+                truncated = false;
+            }
         }
-        if buf.len() == tailn {
-            buf.pop_front();
+        if pos == size {
+            return Ok(0);
         }
-        buf.push_back(s);
+        if crate::mcp::cancel_requested() {
+            return Ok(1);
+        }
+        let mut n = (size - pos).min(buf.len());
+        read_at(pos, &mut buf[..n])?;
+        // Keep a possible CRLF together on the forward pass too.
+        if pos + n < size && buf[n - 1] == b'\r' {
+            n -= 1;
+        }
+        window = 0..n;
+        pos += n;
     }
-    let out = &mut *cx.out;
-    for s in buf.iter() {
-        emit_tail_line(out, s, number);
-    }
-    Ok(0)
 }
 
 pub fn cmd_read(a: &Args, cx: &mut Ctx) -> CmdResult {
@@ -302,4 +266,16 @@ pub fn cmd_read(a: &Args, cx: &mut Ctx) -> CmdResult {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_window_is_bounded_by_file_and_window_size() {
+        assert_eq!(initial_tail_window(1024, 1), 1024);
+        assert_eq!(initial_tail_window(usize::MAX, 1), TAIL_CHUNK_START);
+        assert_eq!(initial_tail_window(usize::MAX, usize::MAX), TAIL_WINDOW_MAX);
+    }
 }

@@ -326,11 +326,25 @@ def main():
     # ---------- read long-line bound / negative selector / device paths ----------
     huge_line = os.path.join(TMP, "huge-line.txt")
     with open(huge_line, "wb") as f:
+        f.write(b"x" * (8 * 1024 * 1024 + 1) + b"\rsecond\r")
+    rc, out, err = run_cli(["read", huge_line, "--tail", "100000"], timeout=20)
+    check("read --tail recognizes CR lines spanning the 8 MiB window",
+          rc == 0 and out == b"x" * (4 * 1024 * 1024) + b" ...[line truncated]\nsecond\n",
+          (rc, len(out), out[-40:]))
+    with open(huge_line, "wb") as f:
         f.write(b"a" * (5 * 1024 * 1024) + b"\nsecond\n")
     rc, out, err = run_cli(["read", huge_line, "--head", "1"], timeout=20)
     check("read bounds an over-long line", rc == 0 and b"line truncated" in out and len(out) <= 4 * 1024 * 1024 + 200, (rc, len(out), err[:100]))
     rc, out, err = run_cli(["read", huge_line, "--tail", "1"], timeout=20)
     check("read --tail large file is bounded and exact", rc == 0 and out == b"second\n", (rc, len(out), out[-40:]))
+    rc, out, err = run_cli(["read", huge_line, "--tail", "2"], timeout=20)
+    check("read --tail caps an over-long line and keeps the next line",
+          rc == 0 and out == b"a" * (4 * 1024 * 1024) + b" ...[line truncated]\nsecond\n",
+          (rc, len(out), out[-40:]))
+    with open(huge_line, "ab") as f:
+        f.write(b"\r\n")
+    rc, out, err = run_cli(["read", huge_line, "--tail", "1", "--number"], timeout=20)
+    check("read --tail preserves a final blank line", rc == 0 and out == b"-\t\n", (rc, out[-40:]))
     rc, out, err = run_cli(["read", ft, "--head", "-1"])
     check("read rejects negative counts", rc != 0 and b"must be >= 0" in err, (rc, err[:120]))
     for tool, args in [("read", ["read", r"\\.\pipe\ffr-nope"]),
