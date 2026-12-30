@@ -1,4 +1,5 @@
 // read.rs — cmd_read (head / tail / start+lines / all, numbering)
+// CodeRabbit setup check: temporary comment line for review-bot verification.
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom};
