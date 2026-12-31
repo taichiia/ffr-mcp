@@ -3,7 +3,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::types::ValueRef;
@@ -11,7 +11,9 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::du::{rollup, Pair};
-use crate::fsops::{abspath_str, basename_str, dirname_str, join_name, list_dir_entries, Glob};
+use crate::fsops::{
+    abspath_str, basename_str, dirname_str, join_name, list_dir_entries, DirEnt, Glob,
+};
 use crate::util::{
     emit_rows, file_row, fmt_of, human, jnum_f, jnum_i, jnum_u, now_f, now_tstr, obj, parse_since,
     py_fstr, py_json, render_file_rows, round2, tstr, vs_owned, Args, CmdResult, Ctx, VERSION_PY,
@@ -134,6 +136,47 @@ impl Drop for BuildCleanup {
     }
 }
 
+/// The previous snapshot and the live SQLite build share one directory.
+struct IndexOutput {
+    dir: PathBuf,
+    db: String,
+    tmp: String,
+}
+
+impl IndexOutput {
+    fn in_tree(root: &str, db: &str, tmp: &str, db_exists: bool) -> Option<Self> {
+        let root = Path::new(root);
+        let mut dir = Path::new(db).parent()?.to_owned();
+        // A root-level output already uses the walk's spelling. Otherwise
+        // resolve aliases once and skip filtering for an external destination.
+        if dir != root {
+            if let (Ok(base), Ok(dest)) = (root.canonicalize(), dir.canonicalize()) {
+                dir = root.join(dest.strip_prefix(base).ok()?);
+            }
+        }
+        let mut name = basename_str(db);
+        // A symlink is already skipped by the walker. Its target is still input.
+        if cfg!(windows) && db_exists && !Path::new(db).is_symlink() {
+            if let Ok(path) = fs::canonicalize(db) {
+                name = basename_str(&path.to_string_lossy());
+            }
+        }
+        Some(Self {
+            dir,
+            db: name,
+            tmp: basename_str(tmp),
+        })
+    }
+}
+
+fn list_index_dir(d: &str, output: Option<&IndexOutput>) -> Option<Vec<DirEnt>> {
+    let mut entries = list_dir_entries(d)?;
+    if let Some(out) = output.filter(|out| out.dir == Path::new(d)) {
+        entries.retain(|e| e.kind != 'f' || (e.name != out.db && e.name != out.tmp));
+    }
+    Some(entries)
+}
+
 struct IdxDir {
     rows: Vec<(String, i64, i64, i64)>,
     subs: Vec<String>,
@@ -185,6 +228,7 @@ fn index_emit_rows(
 #[allow(clippy::too_many_arguments)]
 fn index_walk_big_dir(
     d: &str,
+    output: Option<&IndexOutput>,
     excl_g: &[Glob],
     stack: &mut Vec<String>,
     ins: &mut rusqlite::Statement<'_>,
@@ -195,7 +239,7 @@ fn index_walk_big_dir(
     total: &mut u64,
     errors: &mut i64,
 ) -> Result<(), String> {
-    let entries = match list_dir_entries(d) {
+    let entries = match list_index_dir(d, output) {
         Some(e) => e,
         None => {
             *errors += 1;
@@ -251,7 +295,8 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     if db_path.is_dir() {
         return Err(format!("ff index: --db is a directory: {}", db));
     }
-    if db_path.exists() && !is_ff_index_file(&db) {
+    let db_exists = db_path.exists();
+    if db_exists && !is_ff_index_file(&db) {
         return Err(format!(
             "ff index: refusing to overwrite existing non-index file: {}",
             db
@@ -274,6 +319,7 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
 
     let excl = a.list("exclude");
     let excl_g: Vec<Glob> = excl.iter().map(|p| Glob::new(p, cfg!(windows))).collect();
+    let output = IndexOutput::in_tree(&root, &db, &tmp, db_exists);
 
     let t0 = std::time::Instant::now();
     let mut errors: i64 = 0;
@@ -294,7 +340,7 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
     // to insert and the subdirectories to descend into.  The SQLite writes stay
     // on this thread; only the filesystem walk is parallel.
     let scan = |d: &String| -> Option<IdxDir> {
-        let entries = list_dir_entries(d)?;
+        let entries = list_index_dir(d, output.as_ref())?;
         let mut out = IdxDir {
             rows: Vec::new(),
             subs: Vec::new(),
@@ -378,6 +424,7 @@ pub fn cmd_index(a: &Args, cx: &mut Ctx) -> CmdResult {
             for d in &big_dirs {
                 index_walk_big_dir(
                     d,
+                    output.as_ref(),
                     &excl_g,
                     &mut stack,
                     &mut ins,
