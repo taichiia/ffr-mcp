@@ -88,12 +88,15 @@ fn terminate_pid(pid: u32) {
 
 // ------------------------------- fetch ------------------------------------ //
 pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
-    let url = a.str("url");
+    let url = a.str("url").trim().to_string();
     if url.is_empty() {
         return Err("ff fetch: missing URL".to_string());
     }
+    if url.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err("ff fetch: URL contains invalid control characters".to_string());
+    }
     // security: http(s) only, and never let the URL be parsed as curl options
-    let lower = url.trim().to_ascii_lowercase();
+    let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err(format!(
             "ff fetch: URL must start with http:// or https:// (got '{}')",
@@ -101,8 +104,25 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
         ));
     }
     let timeout = a.float_or("timeout", 30.0);
+    if !timeout.is_finite() || !(0.0..=86400.0).contains(&timeout) {
+        return Err(format!(
+            "ff fetch: --timeout must be a finite number in 0..86400 (got {})",
+            timeout
+        ));
+    }
     let out = a.opt_str("out");
+    if let Some(o) = &out {
+        crate::fsops::reject_device_path("fetch", o)?;
+    }
     let headers = a.list("header");
+    for h in &headers {
+        if h.trim_start().starts_with('@') {
+            return Err("ff fetch: --header must not reference a local file (@...)".to_string());
+        }
+        if h.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return Err("ff fetch: --header contains invalid control characters".to_string());
+        }
+    }
     let curl = if cfg!(windows) {
         crate::util::sys32_path("curl.exe")
     } else {
@@ -112,6 +132,7 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
     // -q must be first: do not read the user's curlrc (which could add
     // unexpected options/proxy/output directives to host fetches).
     c.arg("-q")
+        .arg("-g")
         .arg("-sS")
         .arg("-L")
         .arg("--proto")
@@ -224,6 +245,24 @@ pub fn cmd_fetch(a: &Args, cx: &mut Ctx) -> CmdResult {
 }
 
 // ------------------------------- schedule --------------------------------- //
+fn validate_schedule_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 128
+        || name == "."
+        || name == ".."
+        || name.starts_with('-')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "ff schedule: invalid task name '{}' (allowed: letters, digits, '.', '_', '-'; no path separators or leading '-')",
+            name
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(not(windows))]
 pub fn cmd_schedule(_a: &Args, cx: &mut Ctx) -> CmdResult {
     let _ = writeln!(cx.err, "ff schedule: Windows only");
@@ -269,9 +308,10 @@ pub fn cmd_schedule(a: &Args, cx: &mut Ctx) -> CmdResult {
             Ok(0)
         }
         "add" => {
-            if tname.is_empty() {
+            if name.is_empty() {
                 return Err("ff schedule add: need a NAME".to_string());
             }
+            validate_schedule_name(&name)?;
             let at = a.str("at");
             if at.is_empty() {
                 return Err("ff schedule add: need --at HH:MM".to_string());
@@ -300,9 +340,10 @@ pub fn cmd_schedule(a: &Args, cx: &mut Ctx) -> CmdResult {
             Ok(o.status.code().unwrap_or(-1))
         }
         "del" | "delete" => {
-            if tname.is_empty() {
+            if name.is_empty() {
                 return Err("ff schedule del: need a NAME".to_string());
             }
+            validate_schedule_name(&name)?;
             let o = Command::new(&schtasks)
                 .args(["/Delete", "/TN", &tname, "/F"])
                 .output()
@@ -315,5 +356,32 @@ pub fn cmd_schedule(a: &Args, cx: &mut Ctx) -> CmdResult {
             "ff schedule: unknown action '{}' (list|add|del)",
             other
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_schedule_name_rejects_traversal() {
+        assert!(validate_schedule_name("daily-backup_1.0").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "-flag",
+            r"..\other",
+            r"a\..\b",
+            "a/b",
+            r"a\b",
+            "bad name",
+        ] {
+            assert!(
+                validate_schedule_name(bad).is_err(),
+                "expected rejected: {}",
+                bad
+            );
+        }
     }
 }

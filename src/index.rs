@@ -75,6 +75,18 @@ fn open_ro(path: &str) -> Result<Connection, String> {
         open_path = ap.clone();
     }
     let conn = Connection::open_with_flags(&open_path, flags).map_err(|e| format!("ff: {}", e))?;
+    let _ = conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+    conn.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+        MAX_QUERY_VALUE_BYTES as i32,
+    )
+    .map_err(|e| format!("ff: {}", e))?;
+    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_COLUMN, 256)
+        .map_err(|e| format!("ff: {}", e))?;
+    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_EXPR_DEPTH, 100)
+        .map_err(|e| format!("ff: {}", e))?;
+    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_COMPOUND_SELECT, 50)
+        .map_err(|e| format!("ff: {}", e))?;
     conn.execute_batch("PRAGMA query_only=ON")
         .map_err(|e| format!("ff: {}", e))?;
     Ok(conn)
@@ -854,6 +866,14 @@ fn query_interrupted(e: &rusqlite::Error) -> bool {
 fn query_err(e: &rusqlite::Error) -> String {
     if query_interrupted(e) {
         "ff query: query timed out or was cancelled".to_string()
+    } else if matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::TooBig
+    ) {
+        format!(
+            "ff query: result value exceeds {} bytes",
+            MAX_QUERY_VALUE_BYTES
+        )
     } else {
         format!("ff query: {}", sql_err_msg(e))
     }
@@ -915,6 +935,7 @@ pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
                         truncated = true;
                         break;
                     }
+                    const CELL_OVERHEAD_BYTES: usize = 32;
                     let mut pairs: Vec<(&str, Value)> = Vec::new();
                     for (ci, c) in cols.iter().enumerate() {
                         let vr = r.get_ref(ci).map_err(|e| query_err(&e))?;
@@ -928,7 +949,10 @@ pub fn cmd_query(a: &Args, cx: &mut Ctx) -> CmdResult {
                                 MAX_QUERY_VALUE_BYTES, c
                             ));
                         }
-                        total_value_bytes = total_value_bytes.saturating_add(vlen);
+                        let cell_cost = CELL_OVERHEAD_BYTES
+                            .saturating_add(c.len())
+                            .saturating_add(vlen);
+                        total_value_bytes = total_value_bytes.saturating_add(cell_cost);
                         if total_value_bytes > MAX_QUERY_TOTAL_BYTES {
                             return Err(format!(
                                 "ff query: result set exceeds {} bytes of values; reduce columns/rows",

@@ -300,7 +300,24 @@ pub fn cmd_job(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
 }
 
+fn validate_job_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(format!(
+            "ff job: invalid job id '{}' (allowed: letters, digits, '_', '-')",
+            id
+        ));
+    }
+    Ok(())
+}
+
 fn job_start(a: &Args, cx: &mut Ctx, json: bool) -> CmdResult {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
     let toks = a.list("cmd");
     if toks.is_empty() {
         return Err("ff job start: missing command".to_string());
@@ -310,9 +327,17 @@ fn job_start(a: &Args, cx: &mut Ctx, json: bool) -> CmdResult {
     let shell = a.opt_str("shell").unwrap_or_default();
     let jd = jobs_dir();
     fs::create_dir_all(&jd).map_err(|e| format!("ff job: {}", e))?;
-    let id = format!("j{}", now_ms());
-    let dir = jd.join(&id);
-    fs::create_dir_all(&dir).map_err(|e| format!("ff job: {}", e))?;
+    let pid_self = std::process::id();
+    let (id, dir) = loop {
+        let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand_id = format!("j{}-{}-{}", now_ms(), pid_self, seq);
+        let cand_dir = jd.join(&cand_id);
+        match fs::create_dir(&cand_dir) {
+            Ok(()) => break (cand_id, cand_dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("ff job: {}", e)),
+        }
+    };
     let out_f = dir.join("out.txt");
     let err_f = dir.join("err.txt");
     let fo = fs::File::create(&out_f).map_err(|e| format!("ff job: {}", e))?;
@@ -396,6 +421,7 @@ fn job_list(cx: &mut Ctx, json: bool) -> CmdResult {
 }
 
 fn find_job(id: &str) -> Result<(PathBuf, Value), String> {
+    validate_job_id(id)?;
     let exact = jobs_dir().join(id);
     let dir = if exact.is_dir() {
         exact
@@ -673,4 +699,28 @@ pub fn cli_main(argv: &[String]) -> i32 {
     };
     let _ = cx.out.flush();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_job_id_rejects_traversal_and_absolute_paths() {
+        assert!(validate_job_id("j123456-99-0").is_ok());
+        assert!(validate_job_id("j123_abc").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            r"..\x",
+            "../x",
+            r"C:\Windows",
+            "/etc/passwd",
+            "a/b",
+            r"a\b",
+        ] {
+            assert!(validate_job_id(bad).is_err(), "expected rejected: {}", bad);
+        }
+    }
 }

@@ -413,6 +413,26 @@ def main():
         t0 = time.time()
         rc, out, err = run_cli(args, timeout=8)
         check("device/pipe path rejected by " + tool, rc == 1 and b"device/pipe path" in err and time.time() - t0 < 3, (rc, err[:120]))
+    for badp in (r"\\./pipe\ffr-nope", "//?/pipe/ffr-nope", r"\\localhost\pipe\ffr-nope"):
+        rc_r, _, err_r = run_cli(["read", badp], timeout=8)
+        rc_w, _, err_w = run_cli(["write", badp, "--text", "x"], timeout=8)
+        rc_s, _, err_s = run_cli(["run", "--stdin-file", badp, "--", "cmd", "/c", "echo", "x"], timeout=8)
+        check("mixed/UNC pipe path rejected: " + badp,
+              rc_r == 1 and b"device/pipe path" in err_r
+              and rc_w == 1 and b"device/pipe path" in err_w
+              and rc_s == 1 and b"device/pipe path" in err_s,
+              ((rc_r, err_r[:60]), (rc_w, err_w[:60]), (rc_s, err_s[:60])))
+    # ls multi-batch directory (> 8 KiB NtQueryDirectoryFile buffer)
+    many_dir = os.path.join(TMP, "ls-many")
+    os.makedirs(many_dir, exist_ok=True)
+    want_names = {"long_entry_name_%04d.txt" % i for i in range(300)}
+    for nm in want_names:
+        open(os.path.join(many_dir, nm), "wb").write(b"x")
+    rc, out, err = run_cli(["ls", many_dir], timeout=15)
+    got_lines = out.decode("utf-8", "replace").splitlines()
+    check("ls multi-batch NtQueryDirectoryFile exact without duplicates",
+          rc == 0 and len(got_lines) == len(want_names) and set(got_lines) == want_names,
+          (rc, len(got_lines), len(set(got_lines)), err[:120]))
     # ls path forms: the native directory lister needs a canonical absolute
     # backslash path; relative / forward-slash / dot forms must be normalised
     rc_abs, out_abs, _ = run_cli(["ls", TMP, "--long"])
@@ -483,6 +503,15 @@ def main():
     check("job logs --tail 2", rc == 0 and out == b"L2\nL3\n", out[:80])
     rc, out, err = run_cli(["job", "logs", jid3])
     check("job logs full stream", rc == 0 and out.replace(b"\r\n", b"\n") == b"L1\nL2\nL3\n", out[:80])
+
+    rc, out, err = run_cli(["job", "logs", r"..\x"])
+    check("job logs rejects traversal id", rc != 0 and b"invalid job id" in err, (rc, err[:120]))
+    rc, out, err = run_cli(["job", "stop", r"C:\Windows"])
+    check("job stop rejects absolute path id", rc != 0 and b"invalid job id" in err, (rc, err[:120]))
+    rc, out, err = run_cli(["schedule", "del", r"..\x"])
+    check("schedule del rejects traversal name", rc != 0 and b"invalid task name" in err, (rc, err[:120]))
+    rc, out, err = run_cli(["schedule", "add", r"a\..\b", "--at", "12:00", "--cmd", "echo x"])
+    check("schedule add rejects traversal name", rc != 0 and b"invalid task name" in err, (rc, err[:120]))
 
     # ---------- job stop kills descendants too (not just the direct child) ----------
     def _job_proc_running(img):
@@ -643,6 +672,14 @@ def main():
     check("fetch rejects non-http scheme", is_err and "http" in text.lower(), text[:120])
     text, is_err = m.tool("fetch", {"url": "-o/tmp/x"})
     check("fetch rejects option-looking url", is_err, text[:120])
+    text, is_err = m.tool("fetch", {"url": "http://127.0.0.1:1/", "header": ["@C:/Windows/win.ini"]})
+    check("fetch rejects @file header", is_err and "@" in text, text[:120])
+    text, is_err = m.tool("fetch", {"url": "http://127.0.0.1:1/", "timeout": -1})
+    check("fetch rejects negative timeout", is_err and "timeout" in text.lower(), text[:120])
+    text, is_err = m.tool("fetch", {"url": "http://127.0.0.1:1/", "timeout": 1e308})
+    check("fetch rejects huge timeout", is_err and "timeout" in text.lower(), text[:120])
+    text, is_err = m.tool("fetch", {"url": "http://127.0.0.1:1/", "out": r"\\.\pipe\ffr-nope"})
+    check("fetch rejects device/pipe out path", is_err and "device/pipe path" in text, text[:120])
     m.close()
 
     # ---------- fetch ignores user curlrc (-q) ----------
@@ -700,10 +737,12 @@ def main():
         "print(os.environ.get('FOO', ''))\n"
         "print(os.getcwd())\n"
         "sys.exit(7)\n")
-    elev_out = os.path.join(TMP, "elev_out.txt")
-    elev_err = os.path.join(TMP, "elev_err.txt")
-    elev_cfg = os.path.join(TMP, "elev_cfg.json")
-    open(elev_cfg, "w", encoding="utf-8").write(json.dumps({
+    elev_dir = os.path.join(TMP, "elev_test")
+    os.makedirs(elev_dir, exist_ok=True)
+    elev_out = os.path.join(elev_dir, "elev_out.txt")
+    elev_err = os.path.join(elev_dir, "elev_err.txt")
+    elev_cfg = os.path.join(elev_dir, "elev_cfg.json")
+    cfg_bytes = json.dumps({
         "shell": "none",
         "toks": [sys.executable, elev_payload, "a&b", "%PATH%", '"q"', "x y"],
         "cwd": TMP,
@@ -711,12 +750,48 @@ def main():
         "stdin_path": None,
         "stdout_path": elev_out,
         "stderr_path": elev_err,
-    }))
-    rc, out, err = run_cli(["__elevrun", elev_cfg])
+    }).encode("utf-8")
+    open(elev_cfg, "wb").write(cfg_bytes)
+    cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+    rc, out, err = run_cli(["__elevrun", elev_cfg, "--sha256", cfg_sha])
     eo = open(elev_out, encoding="utf-8").read() if os.path.exists(elev_out) else ""
     check("elevated helper passes argv/env/cwd directly (no cmd parsing)",
           rc == 7 and "a&b" in eo and "%PATH%" in eo and "bar&baz" in eo and "x y" in eo and os.path.normcase(TMP) in os.path.normcase(eo),
           (rc, eo[:220], err[:120]))
+    rc_nosha, _, _ = run_cli(["__elevrun", elev_cfg])
+    check("elevated helper requires --sha256", rc_nosha == 2, rc_nosha)
+    rc_badsha, _, _ = run_cli(["__elevrun", elev_cfg, "--sha256", "0" * 64])
+    check("elevated helper rejects mismatched --sha256", rc_badsha == 2, rc_badsha)
+    outside_out = os.path.join(TMP, "elev_outside.txt")
+    esc_bytes = json.dumps({
+        "shell": "none",
+        "toks": [sys.executable, "-c", "print('bad')"],
+        "cwd": TMP,
+        "env": [],
+        "stdin_path": None,
+        "stdout_path": outside_out,
+        "stderr_path": elev_err,
+    }).encode("utf-8")
+    esc_cfg = os.path.join(elev_dir, "elev_esc.json")
+    open(esc_cfg, "wb").write(esc_bytes)
+    rc_esc, _, _ = run_cli(["__elevrun", esc_cfg, "--sha256", hashlib.sha256(esc_bytes).hexdigest()])
+    check("elevated helper rejects output path outside cfg dir",
+          rc_esc != 0 and not os.path.exists(outside_out), (rc_esc, os.path.exists(outside_out)))
+    to_bytes = json.dumps({
+        "shell": "none",
+        "toks": [sys.executable, "-c", "import time; time.sleep(20)"],
+        "cwd": TMP,
+        "env": [],
+        "timeout": 0.5,
+        "stdin_path": None,
+        "stdout_path": elev_out,
+        "stderr_path": elev_err,
+    }).encode("utf-8")
+    to_cfg = os.path.join(elev_dir, "elev_to.json")
+    open(to_cfg, "wb").write(to_bytes)
+    t0_elev = time.time()
+    rc_to, _, _ = run_cli(["__elevrun", to_cfg, "--sha256", hashlib.sha256(to_bytes).hexdigest()], timeout=10)
+    check("elevated helper enforces timeout", rc_to == 124 and time.time() - t0_elev < 5.0, (rc_to, round(time.time() - t0_elev, 2)))
 
     # timeout also bounds descendants that inherit stdout/stderr after the direct child exits
     t0 = time.time()
@@ -878,6 +953,12 @@ def main():
     check("query timeout interrupts runaway SQL", rc == 1 and b"timed out" in err and time.time() - t0 < 4.0, (rc, round(time.time() - t0, 2), err[:140]))
     rc, out, err = run_cli(["query", db, "SELECT randomblob(2000000) AS b"], timeout=20)
     check("query caps large result values", rc == 1 and b"exceeds" in err, (rc, err[:140]))
+    rc, out, err = run_cli(["query", db, "SELECT length(zeroblob(500000000)) AS n"], timeout=20)
+    check("query enforces SQLite length limit in engine", rc == 1 and b"exceeds" in err, (rc, err[:140]))
+    wide_cols = ", ".join(["1 AS c%d" % i for i in range(60)])
+    wide_sql = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<40000) SELECT %s FROM r" % wide_cols
+    rc, out, err = run_cli(["query", db, wide_sql, "--limit", "40000"], timeout=30)
+    check("query caps wide integer result set memory", rc == 1 and b"exceeds" in err, (rc, err[:140]))
     rc, out, err = run_cli(["query", db, "SELECT 1", "--limit", "200000"])
     check("query rejects excessive limit", rc == 1 and b"limit" in err, (rc, err[:140]))
     rc, out, err = run_cli(["query", db, "SELECT path FROM entries", "--limit", "1", "--json"])
@@ -1497,11 +1578,15 @@ def main():
         return dst, d
 
     def upd_env(state_name, bg=False, **kw):
+        nopath_def = os.path.join(TMP, "upd_nopath_default")
+        os.makedirs(nopath_def, exist_ok=True)
         e = dict(os.environ)
         if bg:
             e.pop("FFR_NO_UPDATE_CHECK", None)
         e["FFR_UPDATE_BASE_URL"] = ubase
         e["FFR_UPDATE_STATE"] = os.path.join(TMP, state_name + ".json")
+        e["FFR_COSIGN"] = ""
+        e["PATH"] = nopath_def
         e.update(kw)
         return e
 
@@ -1586,6 +1671,34 @@ def main():
         check("update without cosign records skipped sigstore",
               rc == 0 and sj.get("updated") is True and "skipped" in str(sj.get("sigstore", ""))
               and open(exe5, "rb").read() == upd_dummy, (rc, out[:240], err[:160]))
+
+        # userinfo localhost bypass must be rejected
+        exe_badurl, _ = fresh_upd_exe()
+        rc, out, err = urun(exe_badurl, ["update", "--check", "--json"],
+                            upd_env("upd_state_badurl", FFR_UPDATE_BASE_URL="http://localhost:@example.com/"))
+        check("update rejects userinfo localhost bypass URL",
+              rc != 0 and "https://" in err, (rc, err[:200]))
+
+        # manifest tag/version mismatch must be rejected
+        open(os.path.join(upd_srv, "latest.json"), "w", encoding="utf-8").write(json.dumps({
+            "schema": 1, "version": "99.0.0", "tag": "v1.0.0",
+            "published_at": "2026-12-28T00:00:00Z",
+            "exe": {"name": "ffr.exe", "size": len(upd_dummy), "sha256": upd_sha}}))
+        exe_mismatch, _ = fresh_upd_exe()
+        rc, out, err = urun(exe_mismatch, ["update", "--check", "--json"], upd_env("upd_state_mismatch"))
+        check("update rejects manifest tag/version mismatch",
+              rc != 0 and "does not match version" in err, (rc, err[:200]))
+
+        # when cosign is present, missing sigstore bundle must be refused (no silent downgrade)
+        write_upd_manifest(version="99.0.0", sigstore=None)
+        dummy_cosign = os.path.join(TMP, "fake-cosign.cmd")
+        open(dummy_cosign, "w", encoding="ascii").write("@exit /b 0\r\n")
+        exe_downgrade, _ = fresh_upd_exe()
+        rc, out, err = urun(exe_downgrade, ["update", "--json"],
+                            upd_env("upd_state_downgrade", FFR_COSIGN=dummy_cosign))
+        check("update refuses missing sigstore bundle when cosign is installed",
+              rc != 0 and "refusing unverified update" in err and open(exe_downgrade, "rb").read() == orig_exe,
+              (rc, err[:200]))
 
         write_upd_manifest(version="99.0.0")
         menv = upd_env("upd_state_mcp")

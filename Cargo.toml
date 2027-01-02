@@ -15,7 +15,7 @@ memchr = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = "2"
 sha1 = "0.10"
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "limits"] }
 
 [profile.release]
 opt-level = 3
