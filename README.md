@@ -9,9 +9,9 @@
 
 **Fast file search + 37 native Windows host tools over MCP — running on the host, outside the agent sandbox, in one ~4 MB Rust exe with ~10 ms startup and zero runtime.**
 
-**Fast by design:** ~10 ms cold start, no shell spawn per call, streaming `grep`, single-pass `report`, SQLite snapshots — faster than the Windows native tool in 41 of 42 benchmark tasks, up to 181× (`systeminfo`) and 9–34× faster than PowerShell equivalents.
+**Fast by design:** ~10 ms cold start, no shell spawn per call, streaming `grep`, single-pass `report`, SQLite snapshots — faster than the Windows native tool in 41 of 42 benchmark tasks, up to 163× (`systeminfo`) and 9–37× faster than PowerShell equivalents.
 
-![ffr vs Windows native tools — hero chart: 41/42 tasks ≥ native, up to 181× (systeminfo), selected speed-ups](docs/benchmark-hero.png)
+![ffr vs Windows native tools — hero chart: 41/42 tasks ≥ native, up to 163× (systeminfo), selected speed-ups](docs/benchmark-hero.png)
 
 `ffr-mcp` is a stdio MCP server and CLI for Claude Desktop, Claude Code, Codex and any MCP-capable client. Your MCP client launches it as a host process, giving the agent a direct link outside its sandbox to real files, processes and Windows APIs. Search files (`grep`, `find`, `report`, SQLite `index`/`query`/`diff`), act on the host (`run`, registry, services, Event Log, TCP ports, windows, clipboard, screenshots, jobs, app restart) and self-update from signed releases (`ffr update`, SHA-256 + optional Sigstore) from one native Win32 binary. No Python, Node or Electron runtime.
 
@@ -69,22 +69,22 @@
 
 ![ffr vs Windows native tools — speed-up chart (42 paired benchmarks, log scale)](docs/benchmark.png)
 
-Selected results from the pre-1.0 performance-pass benchmarks (42 scenarios; median wall-clock, Windows 11 x64, AMD Ryzen 9 8940HX 16C/32T; baselines are the built-in Windows tools measured on the same machine in the same session; numbers vary by machine/workload; speed-up = baseline ÷ ffr):
+Selected results from the ffr 1.0.3 benchmarks (42 scenarios; median wall-clock, Windows 11 x64, AMD Ryzen 9 8940HX 16C/32T; baselines are the built-in Windows tools measured on the same machine in the same session; numbers vary by machine/workload; speed-up = baseline ÷ ffr):
 
 | Task | ffr | Baseline | Speed-up |
 |---|---:|---:|---:|
-| `sysinfo` (system overview) | 17.9 ms | systeminfo.exe 3232.1 ms | **181×** |
-| `read --tail` large file | 11.3 ms | PowerShell Get-Content -Tail 368.7 ms | **32.5×** |
-| `report` (1.7k-file tree, one pass) | 15.3 ms | PowerShell Get-ChildItem 378.7 ms | **24.8×** |
-| `svc --filter` (service filter) | 14.1 ms | PowerShell Get-Service 241.7 ms | **17.1×** |
-| `grep` 22 MB, regex `-i` | 21.2 ms | findstr 210.0 ms | **9.9×** |
-| `eventlog --messages` (10 events) | 29.2 ms | PowerShell Get-WinEvent 267.3 ms | **9.2×** |
-| `ls` 1,500 files | 10.6 ms | cmd dir /b 23.9 ms | **2.25×** |
-| `du` (recursive size) | 12.9 ms | robocopy 27.9 ms | **2.16×** |
-| `grep` 22 MB, literal | 19.5 ms | findstr 40.1 ms | **2.06×** |
-| `net --listen` (TCP endpoints) | 11.9 ms | netstat 20.5 ms | **1.72×** |
+| `sysinfo` (system overview) | 21.4 ms | systeminfo.exe 3489.0 ms | **163×** |
+| `read --tail` large file | 11.6 ms | PowerShell Get-Content -Tail 404.9 ms | **34.8×** |
+| `report` (1.7k-file tree, one pass) | 18.1 ms | PowerShell Get-ChildItem 387.2 ms | **21.4×** |
+| `svc --filter` (service filter) | 17.8 ms | PowerShell Get-Service 306.8 ms | **17.3×** |
+| `eventlog --messages` (10 events) | 30.8 ms | PowerShell Get-WinEvent 374.8 ms | **12.2×** |
+| `grep` 22 MB, regex `-i` | 24.1 ms | findstr 206.3 ms | **8.58×** |
+| `ls` 1,500 files | 10.9 ms | cmd dir /b 25.8 ms | **2.36×** |
+| `grep` 22 MB, literal | 19.4 ms | findstr 40.8 ms | **2.10×** |
+| `du` (recursive size) | 14.2 ms | robocopy 29.2 ms | **2.05×** |
+| `net --listen` (TCP endpoints) | 15.0 ms | netstat 24.5 ms | **1.63×** |
 
-Startup is ~10 ms (`--version`) — faster than `findstr` with no arguments (15.4 ms here) and `cmd /c exit` (17.5 ms). The same chart covers `read --head`, `big`, `recent`, `find` and the 15k-file / 600-directory scale tree (e.g. `grep` 3.9–5.8× faster than `findstr`, `du` 3.9× than `robocopy`, `find` 4.9× than `cmd dir /s`, `report`/`big`/`recent` 26–34× than PowerShell). **41/42 tasks ≥ native**; the only slower case is `svc --full` (0.92×), which also returns per-service start/path/account fields that `sc query state= all` does not. Measured on the pre-1.0 performance-pass build (the charts keep its former v3.3.1 label); v1.0.0 adds the self-updater off the hot path, so startup and tool timings are unchanged.
+Startup is ~10 ms (`--version`) — faster than `findstr` with no arguments (14.2 ms here) and `cmd /c exit` (17.6 ms). The same chart covers `read --head`, `big`, `recent`, `find` and the 15k-file / 600-directory scale tree (e.g. `grep` 4.0–7.5× faster than `findstr` on multi-file trees, `du` 5.3× than `robocopy`, `find` 5.8× than `cmd dir /s`, `report`/`big`/`recent` 31–37× than PowerShell). **41/42 tasks ≥ native**; the only slower case is `svc --full` (0.98×), which also returns per-service start/path/account fields that `sc query state= all` does not. Measured on `main` at `7ebaa59` (reports `ff 1.0.3-rust`, includes the merged #4 index snapshot fix); the self-updater stays off the hot path.
 
 ## Real use cases
 
@@ -295,7 +295,7 @@ The full list — per-tool bounds, state/device-path rules, Job Object and EOF-c
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-157 checks covering MCP protocol negotiation and hardening (byte caps, truncation, cancellation, stdin-EOF cleanup), filesystem safety regressions, installer convergence and skip/require behaviour, self-update, and an FFI smoke pass. Needs a Windows desktop session; no admin rights required. The full list lives in [tests/test_ffr.py](tests/test_ffr.py) and the [CHANGELOG](CHANGELOG.md).
+166 checks covering MCP protocol negotiation and hardening (byte caps, truncation, cancellation, stdin-EOF cleanup), filesystem safety regressions, installer convergence and skip/require behaviour, self-update, and an FFI smoke pass. Needs a Windows desktop session; no admin rights required. The full list lives in [tests/test_ffr.py](tests/test_ffr.py) and the [CHANGELOG](CHANGELOG.md).
 
 ## Keywords / topics
 

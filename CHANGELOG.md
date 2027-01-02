@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### fix: exclude index output database and temporary build file from snapshots (PR #4, by @anguslei2007-code)
+
+- **`index` self-inclusion** (`src/index.rs`, merged from PR #4 by @anguslei2007-code): when `--db` points inside the scanned root, the snapshot no longer includes its own output database or the temporary `.building` file. `IndexOutput::in_tree` resolves the destination against the root (canonicalizing both when the database lives in a subdirectory, and using the on-disk name for existing symlinks) and `list_index_dir` filters only those exact names in that exact directory, so a file that merely shares the name elsewhere in the tree is still indexed. Fixes inflated file counts/bytes and spurious `diff` entries on the first build and on rebuilds. Tests: `check_index_outputs()` adds 9 regression checks (`tests/test_ffr.py` now **166 checks**).
+
+### docs: refreshed benchmark charts and README performance numbers (ff 1.0.3)
+
+- **42-scenario benchmark rerun** on `main` at `7ebaa59` (reports `ff 1.0.3-rust`, includes PR #4): **41/42 tasks ≥ native**, **471/485 paired trials faster**, geometric-mean speed-up **5.87×** (previous README data: 455/475, 5.57×). Only slower task remains `svc --full` at 0.98× (was 0.92×). `sysinfo` 163× (was 181×), `read --tail` 34.8×, `report` 21.4×, `svc --filter` 17.3×, `eventlog --messages` 12.2×, `grep` regex `-i` 8.58×; 15k-file tree: `grep` 7.26×, `du` 5.29×, `find` 5.84×, `report`/`big`/`recent` 30.7–37.3×. README (EN + ZH) tables, intro stats and all four charts (`docs/benchmark*.png`) regenerated; README test count updated to 166 checks.
+
 ## 1.0.3 — 2026-12-31 (six optimization passes, read --tail fix, native-lister path fix, robustness scan, repo tooling)
 
 Bundles everything landed since 1.0.2: algorithm / structure / hot-path / deep native-lister optimization passes and their small-tree follow-up fixes, PR #2 (bounded `read --tail`, by @wndi1130-dot), the `ls` non-canonical-path fix found by the new differential boundary fuzz suites, and repo tooling (CodeRabbit config, PR template). Test suite: 157 integration checks + 8 unit tests.

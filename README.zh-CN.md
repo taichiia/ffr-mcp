@@ -9,9 +9,9 @@
 
 **快速文件搜索 + 37 个原生 Windows 主机工具，通过 MCP 暴露 —— 直接在宿主机（Agent 沙箱之外）运行，单个 ~4 MB Rust exe，~10 ms 启动，零运行时依赖。**
 
-**性能速览：** ~10 ms 冷启动、无逐次 shell 启动开销、流式 `grep`、单遍 `report`、SQLite 快照 —— 42 项基准中 41 项快于 Windows 原生工具，最高快 181×（`systeminfo`），较 PowerShell 基线快 9–34×。
+**性能速览：** ~10 ms 冷启动、无逐次 shell 启动开销、流式 `grep`、单遍 `report`、SQLite 快照 —— 42 项基准中 41 项快于 Windows 原生工具，最高快 163×（`systeminfo`），较 PowerShell 基线快 9–37×。
 
-![ffr 对比 Windows 原生工具 — 精选加速比：42 项中 41 项快于原生，最高 181×（systeminfo）](docs/benchmark-hero.zh-CN.png)
+![ffr 对比 Windows 原生工具 — 精选加速比：42 项中 41 项快于原生，最高 163×（systeminfo）](docs/benchmark-hero.zh-CN.png)
 
 `ffr-mcp` 是面向 Claude Desktop、Claude Code、Codex 以及所有支持 MCP 的客户端的 stdio MCP 服务器 + CLI。它由 MCP 客户端作为宿主机进程启动，为 Agent 提供一条沙箱之外、通往真实文件/进程/Windows API 的直连通道。一个原生 Win32 可执行文件即可搜索文件（`grep`、`find`、`report`、SQLite `index`/`query`/`diff`）、在主机上操作（`run`、注册表、服务、事件日志、TCP 端口、窗口、剪贴板、截图、后台任务、重启应用），并可从带签名的 Release 自更新（`ffr update`，SHA-256 + 可选 Sigstore 校验）。不需要 Python、Node 或 Electron 运行时。
 
@@ -69,22 +69,22 @@
 
 ![ffr 对比 Windows 原生工具 — 加速比图（42 个成对基准，对数刻度）](docs/benchmark.zh-CN.png)
 
-1.0.0 之前性能优化构建的代表性基准结果（42 个场景；中位墙钟时间，Windows 11 x64，AMD Ryzen 9 8940HX 16C/32T；基线为同机同轮实测的 Windows 内置工具；数字因机器/负载而异；提速 = 基线 ÷ ffr）：
+ffr 1.0.3 的代表性基准结果（42 个场景；中位墙钟时间，Windows 11 x64，AMD Ryzen 9 8940HX 16C/32T；基线为同机同轮实测的 Windows 内置工具；数字因机器/负载而异；提速 = 基线 ÷ ffr）：
 
 | 任务 | ffr | 基线 | 提速 |
 |---|---:|---:|---:|
-| `sysinfo`（系统概况） | 17.9 ms | systeminfo.exe 3232.1 ms | **181×** |
-| `read --tail` 大文件尾部 | 11.3 ms | PowerShell Get-Content -Tail 368.7 ms | **32.5×** |
-| `report`（1.7k 文件树，单遍） | 15.3 ms | PowerShell Get-ChildItem 378.7 ms | **24.8×** |
-| `svc --filter`（服务过滤） | 14.1 ms | PowerShell Get-Service 241.7 ms | **17.1×** |
-| `grep` 22 MB 正则忽略大小写 | 21.2 ms | findstr 210.0 ms | **9.9×** |
-| `eventlog --messages`（10 条事件） | 29.2 ms | PowerShell Get-WinEvent 267.3 ms | **9.2×** |
-| `ls` 1,500 文件 | 10.6 ms | cmd dir /b 23.9 ms | **2.25×** |
-| `du`（递归目录统计） | 12.9 ms | robocopy 27.9 ms | **2.16×** |
-| `grep` 22 MB 字面量 | 19.5 ms | findstr 40.1 ms | **2.06×** |
-| `net --listen`（TCP 端口枚举） | 11.9 ms | netstat 20.5 ms | **1.72×** |
+| `sysinfo`（系统概况） | 21.4 ms | systeminfo.exe 3489.0 ms | **163×** |
+| `read --tail` 大文件尾部 | 11.6 ms | PowerShell Get-Content -Tail 404.9 ms | **34.8×** |
+| `report`（1.7k 文件树，单遍） | 18.1 ms | PowerShell Get-ChildItem 387.2 ms | **21.4×** |
+| `svc --filter`（服务过滤） | 17.8 ms | PowerShell Get-Service 306.8 ms | **17.3×** |
+| `eventlog --messages`（10 条事件） | 30.8 ms | PowerShell Get-WinEvent 374.8 ms | **12.2×** |
+| `grep` 22 MB 正则忽略大小写 | 24.1 ms | findstr 206.3 ms | **8.58×** |
+| `ls` 1,500 文件 | 10.9 ms | cmd dir /b 25.8 ms | **2.36×** |
+| `grep` 22 MB 字面量 | 19.4 ms | findstr 40.8 ms | **2.10×** |
+| `du`（递归目录统计） | 14.2 ms | robocopy 29.2 ms | **2.05×** |
+| `net --listen`（TCP 端口枚举） | 15.0 ms | netstat 24.5 ms | **1.63×** |
 
-进程启动约 10 ms（`--version`）—— 比无参数 `findstr`（本轮 15.4 ms）和 `cmd /c exit`（17.5 ms）都快。同一张图还覆盖 `read --head`、`big`、`recent`、`find` 以及 15k 文件 / 600 目录的规模树（如 `grep` 比 `findstr` 快 3.9–5.8×、`du` 比 `robocopy` 快 3.9×、`find` 比 `cmd dir /s` 快 4.9×、`report`/`big`/`recent` 比 PowerShell 快 26–34×）。**41/42 项 ≥ 原生**；唯一慢于原生基线的是 `svc --full`（0.92×），因为它还会返回 `sc query state= all` 不提供的每服务 start/path/account 字段。以上基准测于 1.0.0 之前的性能优化构建（图表仍沿用旧的 v3.3.1 标签）；v1.0.0 新增的自更新完全位于热路径之外，启动与工具耗时不变。
+进程启动约 10 ms（`--version`）—— 比无参数 `findstr`（本轮 14.2 ms）和 `cmd /c exit`（17.6 ms）都快。同一张图还覆盖 `read --head`、`big`、`recent`、`find` 以及 15k 文件 / 600 目录的规模树（如多文件 `grep` 比 `findstr` 快 4.0–7.5×、`du` 比 `robocopy` 快 5.3×、`find` 比 `cmd dir /s` 快 5.8×、`report`/`big`/`recent` 比 PowerShell 快 31–37×）。**41/42 项 ≥ 原生**；唯一慢于原生基线的是 `svc --full`（0.98×），因为它还会返回 `sc query state= all` 不提供的每服务 start/path/account 字段。基准测于 `main` `7ebaa59`（自报 `ff 1.0.3-rust`，含合并的 #4 index 快照修复）；自更新完全位于热路径之外。
 
 ## 真实使用场景
 
@@ -294,7 +294,7 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 python tests/test_ffr.py target\x86_64-pc-windows-msvc\release\ffr.exe
 ```
 
-157 项检查，覆盖 MCP 协议协商与加固（字节上限、截断、取消、stdin EOF 清理）、文件系统安全回归、安装器收敛与跳过/强制行为、自更新，以及 FFI 冒烟。需要 Windows 桌面会话，不需要管理员。完整清单见 [tests/test_ffr.py](tests/test_ffr.py) 与 [CHANGELOG](CHANGELOG.md)。
+166 项检查，覆盖 MCP 协议协商与加固（字节上限、截断、取消、stdin EOF 清理）、文件系统安全回归、安装器收敛与跳过/强制行为、自更新，以及 FFI 冒烟。需要 Windows 桌面会话，不需要管理员。完整清单见 [tests/test_ffr.py](tests/test_ffr.py) 与 [CHANGELOG](CHANGELOG.md)。
 
 ## 关键词 / Topics
 
