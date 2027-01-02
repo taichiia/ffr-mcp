@@ -18,9 +18,13 @@ use crate::util::{atomic_write, jnum_u, obj, py_json, tstr, vs, vs_owned, Args, 
 use crate::VERSION;
 
 pub const DEFAULT_BASE: &str = "https://github.com/taichiia/ffr-mcp/releases/latest/download/";
-const SIGSTORE_IDENTITY_RE: &str =
-    r"^https://github\.com/taichiia/ffr-mcp/\.github/workflows/release\.yml@refs/tags/v[0-9]";
+const SIGSTORE_IDENTITY_PREFIX: &str =
+    "https://github.com/taichiia/ffr-mcp/.github/workflows/release.yml@refs/tags/";
 const SIGSTORE_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+fn sigstore_identity_for_tag(tag: &str) -> String {
+    format!("{}{}", SIGSTORE_IDENTITY_PREFIX, tag)
+}
 const CHECK_INTERVAL_SECS: u64 = 24 * 3600;
 const BG_DELAY: Duration = Duration::from_secs(4);
 const MANIFEST_MAX: u64 = 256 * 1024;
@@ -101,6 +105,29 @@ fn lock_path_for(state: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+fn is_allowed_http_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port_ok = match tail {
+            "" => true,
+            t => t
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+        };
+        return host == "::1" && port_ok;
+    }
+    let (host, port_ok) = match authority.split_once(':') {
+        Some((h, p)) => (h, !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+        None => (authority, true),
+    };
+    port_ok && matches!(host, "127.0.0.1" | "localhost")
+}
+
 fn base_url(cli: Option<&str>) -> Result<String, String> {
     let mut u = cli
         .map(|s| s.trim().to_string())
@@ -112,12 +139,17 @@ fn base_url(cli: Option<&str>) -> Result<String, String> {
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_BASE.to_string());
+    if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "ff update: base URL contains invalid whitespace/control characters: {}",
+            u
+        ));
+    }
     let ok = if u.starts_with("https://") {
         true
     } else if let Some(rest) = u.strip_prefix("http://") {
-        let hostport = rest.split('/').next().unwrap_or("");
-        let host = hostport.split(':').next().unwrap_or("");
-        host == "127.0.0.1" || host == "localhost" || host == "[::1]" || hostport == "[::1]"
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        is_allowed_http_authority(authority)
     } else {
         false
     };
@@ -319,7 +351,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
-fn sha256_bytes(data: &[u8]) -> String {
+pub(crate) fn sha256_bytes(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     hex_lower(&h.finalize())
@@ -622,9 +654,10 @@ fn curl_base(url: &str) -> Command {
         c.args(["--proto", "=https", "--proto-redir", "=https"]);
         #[cfg(windows)]
         {
-            // Schannel's hard-fail revocation check breaks on restricted networks; the
-            // binary is independently verified by SHA-256 (and Sigstore when available).
-            c.arg("--ssl-no-revoke");
+            // Best-effort revocation check avoids breaking restricted/offline networks
+            // while still checking CRLs/OCSP when reachable; the binary is also
+            // verified by SHA-256 (and Sigstore when available).
+            c.arg("--ssl-revoke-best-effort");
             if !proxy_env_set() {
                 if let Some(proxy) = windows_system_proxy(url_host(url)) {
                     c.arg("-x").arg(proxy);
@@ -729,6 +762,12 @@ fn parse_manifest(v: &Value) -> Result<Manifest, String> {
         .filter(|s| safe_name(s))
         .ok_or("ff update: manifest missing/invalid tag")?
         .to_string();
+    if tag.strip_prefix('v') != Some(version.as_str()) {
+        return Err(format!(
+            "ff update: manifest tag '{}' does not match version '{}'",
+            tag, version
+        ));
+    }
     let exe = o
         .get("exe")
         .and_then(|x| x.as_object())
@@ -892,10 +931,26 @@ struct TmpDir(PathBuf);
 
 impl TmpDir {
     fn new() -> Result<TmpDir, String> {
-        let p = env::temp_dir().join(format!("ffr-update-{}-{}", std::process::id(), now_nanos()));
-        fs::create_dir_all(&p)
-            .map_err(|e| format!("ff update: cannot create temp dir {}: {}", p.display(), e))?;
-        Ok(TmpDir(p))
+        let base = env::temp_dir();
+        let pid = std::process::id();
+        let mut nonce = now_nanos();
+        for _ in 0..64 {
+            let p = base.join(format!("ffr-update-{}-{}", pid, nonce));
+            match fs::create_dir(&p) {
+                Ok(()) => return Ok(TmpDir(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    nonce = nonce.wrapping_add(1);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "ff update: cannot create temp dir {}: {}",
+                        p.display(),
+                        e
+                    ))
+                }
+            }
+        }
+        Err("ff update: cannot create unique temp dir".to_string())
     }
     fn path(&self) -> &Path {
         &self.0
@@ -1074,13 +1129,13 @@ fn find_cosign() -> Option<String> {
     }
 }
 
-fn verify_sigstore(cosign: &str, exe: &Path, bundle: &Path) -> Result<(), String> {
+fn verify_sigstore(cosign: &str, exe: &Path, bundle: &Path, tag: &str) -> Result<(), String> {
     let mut c = Command::new(cosign);
     c.arg("verify-blob")
         .arg("--bundle")
         .arg(bundle)
-        .arg("--certificate-identity-regexp")
-        .arg(SIGSTORE_IDENTITY_RE)
+        .arg("--certificate-identity")
+        .arg(sigstore_identity_for_tag(tag))
         .arg("--certificate-oidc-issuer")
         .arg(SIGSTORE_OIDC_ISSUER)
         .arg(exe);
@@ -1132,8 +1187,70 @@ fn apply_manifest(
     let url = format!("{}{}", base, m.exe_name);
     let dl_timeout = timeout_secs.clamp(60, 300);
     curl_download_file(&url, &dl, m.exe_size, dl_timeout)?;
-    let got_size = fs::metadata(&dl)
-        .map_err(|e| format!("ff update: downloaded file missing: {}", e))?
+    let exe_name = exe_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ffr.exe".to_string());
+    // Copy into an exclusively created staging file next to the running exe and
+    // verify size, SHA-256, and Sigstore directly on that staging file before
+    // swapping it into place (closes the verify-to-replace TOCTOU window).
+    struct StagingGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for StagingGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+    let mut nonce = now_nanos();
+    let (staging, mut sf) = loop {
+        let cand = exe_dir.join(format!(
+            ".{}.new-{}-{}",
+            exe_name,
+            std::process::id(),
+            nonce
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                nonce = nonce.wrapping_add(1);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "ff update: cannot write next to {}: {} (install under a user-writable folder or run as administrator)",
+                    exe_path.display(),
+                    e
+                ))
+            }
+        }
+    };
+    let mut guard = StagingGuard {
+        path: staging.clone(),
+        armed: true,
+    };
+    {
+        let mut src = fs::File::open(&dl)
+            .map_err(|e| format!("ff update: downloaded file missing: {}", e))?;
+        std::io::copy(&mut src, &mut sf).map_err(|e| {
+            format!(
+                "ff update: cannot write next to {}: {} (install under a user-writable folder or run as administrator)",
+                exe_path.display(),
+                e
+            )
+        })?;
+        sf.sync_all()
+            .map_err(|e| format!("ff update: cannot flush staging file: {}", e))?;
+    }
+    drop(sf);
+    let got_size = fs::metadata(&staging)
+        .map_err(|e| format!("ff update: staging file missing: {}", e))?
         .len();
     if got_size != m.exe_size {
         return Err(format!(
@@ -1142,39 +1259,45 @@ fn apply_manifest(
         ));
     }
     let got_sha =
-        sha256_file(&dl).map_err(|e| format!("ff update: cannot hash download: {}", e))?;
+        sha256_file(&staging).map_err(|e| format!("ff update: cannot hash download: {}", e))?;
     if !got_sha.eq_ignore_ascii_case(&m.exe_sha256) {
         return Err(format!(
             "ff update: SHA-256 mismatch (manifest {}, downloaded {})",
             m.exe_sha256, got_sha
         ));
     }
-    // Optional/required Sigstore verification via an installed cosign.
+    // Optional/required Sigstore verification via an installed cosign. When
+    // cosign is available, refuse a manifest that omits the Sigstore bundle
+    // instead of silently downgrading to SHA-256 only.
+    let cosign = find_cosign();
     let sig_state: String = match &m.sigstore {
-        Some(sig_name) => {
-            let cosign = find_cosign();
-            match cosign {
-                None => {
-                    if sigstore_required {
-                        return Err(
-                            "ff update: --sigstore requested but cosign was not found in PATH (install cosign or set FFR_COSIGN)".to_string()
-                        );
-                    }
-                    "skipped (cosign not found; SHA-256 verified)".to_string()
+        Some(sig_name) => match cosign {
+            None => {
+                if sigstore_required {
+                    return Err(
+                        "ff update: --sigstore requested but cosign was not found in PATH (install cosign or set FFR_COSIGN)".to_string()
+                    );
                 }
-                Some(cs) => {
-                    let bpath = tmp.path().join(sig_name);
-                    let burl = format!("{}{}", base, sig_name);
-                    curl_download_file(&burl, &bpath, BUNDLE_MAX, dl_timeout.min(60))?;
-                    verify_sigstore(&cs, &dl, &bpath)?;
-                    "verified".to_string()
-                }
+                "skipped (cosign not found; SHA-256 verified)".to_string()
             }
-        }
+            Some(cs) => {
+                let bpath = tmp.path().join(sig_name);
+                let burl = format!("{}{}", base, sig_name);
+                curl_download_file(&burl, &bpath, BUNDLE_MAX, dl_timeout.min(60))?;
+                verify_sigstore(&cs, &staging, &bpath, &m.tag)?;
+                "verified".to_string()
+            }
+        },
         None => {
             if sigstore_required {
                 return Err(
                     "ff update: --sigstore requested but the release has no Sigstore bundle"
+                        .to_string(),
+                );
+            }
+            if cosign.is_some() {
+                return Err(
+                    "ff update: cosign is installed but the release manifest has no Sigstore bundle (refusing unverified update)"
                         .to_string(),
                 );
             }
@@ -1188,10 +1311,6 @@ fn apply_manifest(
     } else {
         "old".to_string()
     };
-    let exe_name = exe_path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "ffr.exe".to_string());
     let mut backup = exe_dir.join(format!("{}.bak-{}", exe_name, old_tag));
     if backup.exists() {
         for i in 2..1000 {
@@ -1202,16 +1321,7 @@ fn apply_manifest(
             }
         }
     }
-    let staging = exe_dir.join(format!(".{}.new-{}", exe_name, std::process::id()));
-    if let Err(e) = fs::copy(&dl, &staging) {
-        return Err(format!(
-            "ff update: cannot write next to {}: {} (install under a user-writable folder or run as administrator)",
-            exe_path.display(),
-            e
-        ));
-    }
     if let Err(e) = fs::rename(&exe_path, &backup) {
-        let _ = fs::remove_file(&staging);
         return Err(format!(
             "ff update: cannot move current exe aside ({}): {} (a user-writable install folder or administrator rights are required)",
             exe_path.display(),
@@ -1220,9 +1330,9 @@ fn apply_manifest(
     }
     if let Err(e) = fs::rename(&staging, &exe_path) {
         let _ = fs::rename(&backup, &exe_path);
-        let _ = fs::remove_file(&staging);
         return Err(format!("ff update: cannot install new exe: {}", e));
     }
+    guard.armed = false;
     Ok(ApplyResult {
         to: m.version.clone(),
         path: exe_path.to_string_lossy().into_owned(),
@@ -1499,6 +1609,24 @@ mod tests {
         assert!(parse_manifest(&bad).is_err());
         let bad2 = json!({"version": "1.0.1", "tag": "v1.0.1", "exe": {"name": "..\\\\evil.exe", "size": 1, "sha256": "a".repeat(64)}});
         assert!(parse_manifest(&bad2).is_err());
+        let mismatch = json!({"version": "99.0.0", "tag": "v1.0.0", "exe": {"name": "ffr.exe", "size": 1, "sha256": "a".repeat(64)}});
+        assert!(parse_manifest(&mismatch).is_err());
+    }
+
+    #[test]
+    fn base_url_and_sigstore_identity_validation() {
+        assert!(base_url(Some("https://example.com/releases")).is_ok());
+        assert!(base_url(Some("http://localhost:8080/")).is_ok());
+        assert!(base_url(Some("http://127.0.0.1:8080/")).is_ok());
+        assert!(base_url(Some("http://[::1]:8080/")).is_ok());
+        assert!(base_url(Some("http://localhost:@evil.com/")).is_err());
+        assert!(base_url(Some("http://127.0.0.1:80@evil.com/")).is_err());
+        assert!(base_url(Some("http://evil.com/")).is_err());
+        assert!(base_url(Some("https://example.com/a\nb")).is_err());
+        assert_eq!(
+            sigstore_identity_for_tag("v1.0.3"),
+            "https://github.com/taichiia/ffr-mcp/.github/workflows/release.yml@refs/tags/v1.0.3"
+        );
     }
 
     #[test]

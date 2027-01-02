@@ -562,6 +562,7 @@ pub fn cmd_run(a: &Args, cx: &mut Ctx) -> CmdResult {
             Some(s.into_bytes())
         }
     } else if let Some(f) = a.opt_str("stdin_file") {
+        crate::fsops::reject_device_path("run", &f)?;
         Some(std::fs::read(&f).map_err(|e| format!("ff run: {}", crate::util::py_oserr(&e, &f)))?)
     } else {
         None
@@ -766,50 +767,86 @@ mod imp_elevate {
         a: &Args,
         cx: &mut Ctx,
     ) -> CmdResult {
-        let tmp = std::env::temp_dir().join(format!(
-            "ff-elev-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&tmp).map_err(|e| format!("ff run: {}", e))?;
+        let tmp_base = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = loop {
+            let cand = tmp_base.join(format!("ff-elev-{}-{}", pid, nonce));
+            match std::fs::create_dir(&cand) {
+                Ok(()) => break cand,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    nonce = nonce.wrapping_add(1);
+                }
+                Err(e) => return Err(format!("ff run: {}", e)),
+            }
+        };
         let _cleanup = TempCleanup(tmp.clone());
         let out_f = tmp.join("out.txt");
         let err_f = tmp.join("err.txt");
         let stdin_f = tmp.join("stdin.txt");
-        std::fs::File::create(&out_f).map_err(|e| format!("ff run: {}", e))?;
-        std::fs::File::create(&err_f).map_err(|e| format!("ff run: {}", e))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_f)
+            .map_err(|e| format!("ff run: {}", e))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&err_f)
+            .map_err(|e| format!("ff run: {}", e))?;
         let has_stdin = stdin_data.is_some();
         if let Some(d) = &stdin_data {
-            std::fs::write(&stdin_f, d).map_err(|e| format!("ff run: {}", e))?;
+            let mut sf = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&stdin_f)
+                .map_err(|e| format!("ff run: {}", e))?;
+            sf.write_all(d).map_err(|e| format!("ff run: {}", e))?;
         }
+        let timeout_opt = if timeout.is_finite() && timeout > 0.0 {
+            Some(timeout)
+        } else {
+            None
+        };
         // The elevated helper (this same ffr binary, hidden __elevrun subcommand)
         // receives argv/cwd/env as structured JSON and spawns the target directly,
-        // so shell=none arguments never pass through cmd.exe's parser.
+        // so shell=none arguments never pass through cmd.exe's parser. Its SHA-256
+        // digest is passed on the UAC-approved command line so a medium-integrity
+        // process cannot tamper with config.json during the prompt window.
         let cfg = serde_json::json!({
             "shell": shell,
             "toks": toks,
             "cwd": cwd,
             "env": envs,
+            "timeout": timeout_opt,
             "stdin_path": if has_stdin { Some(stdin_f.to_string_lossy().into_owned()) } else { None },
             "stdout_path": out_f.to_string_lossy().into_owned(),
             "stderr_path": err_f.to_string_lossy().into_owned(),
         });
+        let cfg_bytes = serde_json::to_vec(&cfg).map_err(|e| format!("ff run: {}", e))?;
+        let cfg_sha = crate::update::sha256_bytes(&cfg_bytes);
         let cfg_path = tmp.join("config.json");
-        std::fs::write(
-            &cfg_path,
-            serde_json::to_string(&cfg).map_err(|e| format!("ff run: {}", e))?,
-        )
-        .map_err(|e| format!("ff run: {}", e))?;
+        {
+            let mut cf = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&cfg_path)
+                .map_err(|e| format!("ff run: {}", e))?;
+            cf.write_all(&cfg_bytes)
+                .map_err(|e| format!("ff run: {}", e))?;
+            cf.sync_all().map_err(|e| format!("ff run: {}", e))?;
+        }
 
         let helper = clean_current_exe()?;
         let verb = w("runas");
         let file = w(&helper);
         let params = w(&format!(
-            "__elevrun {}",
-            quote_arg(&cfg_path.to_string_lossy())
+            "__elevrun {} --sha256 {}",
+            quote_arg(&cfg_path.to_string_lossy()),
+            cfg_sha
         ));
         let mut sei = ShellExecuteInfoW {
             cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
@@ -879,6 +916,9 @@ mod imp_elevate {
             unsafe {
                 GetExitCodeProcess(sei.h_process, &mut code);
             }
+            if code == 124 {
+                timed_out = true;
+            }
         }
         unsafe {
             CloseHandle(sei.h_process);
@@ -899,18 +939,85 @@ mod imp_elevate {
         super::emit_run(a, cx, &r)
     }
 
-    // Hidden helper entry: __elevrun <config.json>.  Runs with the user's
-    // elevated token (invoked via ShellExecuteExW runas) and executes the
+    fn is_reparse_point(md: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        md.file_type().is_symlink() || (md.file_attributes() & 0x400 != 0)
+    }
+
+    /// Open a helper output file strictly inside `cfg_dir` without following
+    /// symlinks or junctions, refusing device/pipe paths and truncating only
+    /// after verifying the opened handle is a regular non-reparse file.
+    fn open_helper_output(p: &str, cfg_dir: &Path) -> Result<std::fs::File, String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        if crate::fsops::is_device_or_pipe_path(p) {
+            return Err(format!("refusing device/pipe output path '{}'", p));
+        }
+        let target = Path::new(p);
+        let parent = target
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .ok_or_else(|| format!("output path has no parent directory: '{}'", p))?;
+        let parent_canon =
+            std::fs::canonicalize(parent).map_err(|e| format!("cannot resolve parent: {}", e))?;
+        if parent_canon != cfg_dir {
+            return Err("output path must stay inside config directory".to_string());
+        }
+        if let Ok(md) = std::fs::symlink_metadata(target) {
+            if is_reparse_point(&md) || md.is_dir() {
+                return Err(format!("refusing symlink/reparse output path '{}'", p));
+            }
+        }
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(target)
+            .map_err(|e| format!("{}", e))?;
+        let md = f.metadata().map_err(|e| format!("{}", e))?;
+        if is_reparse_point(&md) || md.is_dir() {
+            return Err(format!("refusing reparse/directory output path '{}'", p));
+        }
+        f.set_len(0).map_err(|e| format!("{}", e))?;
+        Ok(f)
+    }
+
+    // Hidden helper entry: __elevrun <config.json> --sha256 <hex>.  Runs with the
+    // user's elevated token (invoked via ShellExecuteExW runas), verifies the
+    // config digest passed on the UAC-approved command line, and executes the
     // configured command directly with stdin/stdout/stderr redirected to files.
     pub fn helper_main(args: &[String]) -> i32 {
-        let Some(cfg_path) = args.first() else {
+        let (Some(cfg_path), Some(flag), Some(expected_sha)) =
+            (args.first(), args.get(1), args.get(2))
+        else {
             return 2;
         };
-        let raw = match std::fs::read_to_string(cfg_path) {
-            Ok(s) => s,
+        if flag != "--sha256"
+            || expected_sha.len() != 64
+            || !expected_sha.chars().all(|c| c.is_ascii_hexdigit())
+            || args.len() != 3
+        {
+            return 2;
+        }
+        if crate::fsops::is_device_or_pipe_path(cfg_path) {
+            return 2;
+        }
+        let cfg_dir = match Path::new(cfg_path)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .and_then(|d| std::fs::canonicalize(d).ok())
+        {
+            Some(d) => d,
+            None => return 2,
+        };
+        let raw = match std::fs::read(cfg_path) {
+            Ok(b) => b,
             Err(_) => return 2,
         };
-        let cfg: serde_json::Value = match serde_json::from_str(&raw) {
+        if !crate::update::sha256_bytes(&raw).eq_ignore_ascii_case(expected_sha) {
+            return 2;
+        }
+        let cfg: serde_json::Value = match serde_json::from_slice(&raw) {
             Ok(v) => v,
             Err(_) => return 2,
         };
@@ -940,13 +1047,19 @@ mod imp_elevate {
                     .collect()
             })
             .unwrap_or_default();
+        let timeout = cfg
+            .get("timeout")
+            .and_then(|v| v.as_f64())
+            .filter(|t| t.is_finite() && *t > 0.0);
         let stdin_path = cfg.get("stdin_path").and_then(|v| v.as_str());
         let out_path = cfg.get("stdout_path").and_then(|v| v.as_str());
         let err_path = cfg.get("stderr_path").and_then(|v| v.as_str());
 
         let write_err = |msg: &str| {
             if let Some(p) = err_path {
-                let _ = std::fs::write(p, msg.as_bytes());
+                if let Ok(mut f) = open_helper_output(p, &cfg_dir) {
+                    let _ = f.write_all(msg.as_bytes());
+                }
             }
         };
 
@@ -992,6 +1105,10 @@ mod imp_elevate {
             }
         }
         if let Some(sp) = stdin_path {
+            if crate::fsops::is_device_or_pipe_path(sp) {
+                write_err("ff run: refusing device/pipe stdin path");
+                return 1;
+            }
             match std::fs::File::open(sp) {
                 Ok(f) => {
                     cmd.stdin(Stdio::from(f));
@@ -1005,7 +1122,7 @@ mod imp_elevate {
             cmd.stdin(Stdio::null());
         }
         if let Some(p) = out_path {
-            match std::fs::File::create(p) {
+            match open_helper_output(p, &cfg_dir) {
                 Ok(f) => {
                     cmd.stdout(Stdio::from(f));
                 }
@@ -1016,7 +1133,7 @@ mod imp_elevate {
             }
         }
         if let Some(p) = err_path {
-            match std::fs::File::create(p) {
+            match open_helper_output(p, &cfg_dir) {
                 Ok(f) => {
                     cmd.stderr(Stdio::from(f));
                 }
@@ -1032,20 +1149,41 @@ mod imp_elevate {
                 return 1;
             }
         };
-        if let Some(j) = &job {
-            let _ = j.assign_child(&child);
-        }
+        let job_ok = job
+            .as_ref()
+            .map(|j| j.assign_child(&child))
+            .unwrap_or(false);
         if !super::resume_process(&child) {
-            let _ = child.kill();
-            let _ = child.wait();
+            super::kill_tree(job.as_ref(), job_ok, &mut child);
             write_err("ff run: cannot resume child process");
             return 1;
         }
-        match child.wait() {
-            Ok(st) => st.code().unwrap_or(1),
-            Err(e) => {
-                write_err(&format!("ff run: wait failed: {}", e));
-                1
+        let deadline = timeout
+            .and_then(|t| Duration::try_from_secs_f64(t).ok())
+            .and_then(|d| Instant::now().checked_add(d));
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return st.code().unwrap_or(1),
+                Ok(None) => {
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            super::kill_tree(job.as_ref(), job_ok, &mut child);
+                            return 124;
+                        }
+                    }
+                    let ms = match deadline {
+                        Some(dl) => dl
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .clamp(1, 50) as u32,
+                        None => 50,
+                    };
+                    super::wait_child_h(&child, ms);
+                }
+                Err(e) => {
+                    write_err(&format!("ff run: wait failed: {}", e));
+                    return 1;
+                }
             }
         }
     }

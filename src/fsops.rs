@@ -40,20 +40,37 @@ pub fn is_device_or_pipe_path(p: &str) -> bool {
     if s.is_empty() {
         return false;
     }
-    let low = s.to_ascii_lowercase();
-    if low.starts_with("\\\\.\\") || low.starts_with("//./") {
+    let norm = s.replace('/', "\\");
+    let low = norm.to_ascii_lowercase();
+    if low.starts_with("\\\\.\\") {
         return true;
     }
-    if low.starts_with("\\\\?\\") || low.starts_with("//?/") {
-        let rest = &low[4..];
+    if let Some(rest) = low.strip_prefix("\\\\?\\") {
         if rest.starts_with("globalroot")
+            || rest == "pipe"
             || rest.starts_with("pipe\\")
+            || rest == "mailslot"
             || rest.starts_with("mailslot\\")
+            || rest.starts_with("volume{")
+            || rest.starts_with("physicaldrive")
+            || (rest.len() == 2
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':')
         {
             return true;
         }
+        if let Some(unc) = rest.strip_prefix("unc\\") {
+            let share = unc.split('\\').nth(1).unwrap_or("");
+            if share == "pipe" || share == "mailslot" {
+                return true;
+            }
+        }
+    } else if let Some(unc) = low.strip_prefix("\\\\") {
+        let share = unc.split('\\').nth(1).unwrap_or("");
+        if share == "pipe" || share == "mailslot" {
+            return true;
+        }
     }
-    let norm = s.replace('/', "\\");
     for comp in norm.split('\\') {
         if comp.is_empty() || comp == "." || comp == ".." {
             continue;
@@ -788,6 +805,7 @@ mod winlist {
             info_class: u32,
             single: u8,
             name: *mut UnicodeString,
+            restart_scan: u8,
         ) -> i32;
         fn NtClose(h: *mut c_void) -> i32;
     }
@@ -934,6 +952,7 @@ mod winlist {
                         2, // FileFullDirectoryInformation
                         0,
                         std::ptr::null_mut(),
+                        0,
                     );
                     if rc == STATUS_NO_MORE_FILES {
                         break;
@@ -1037,5 +1056,69 @@ mod winlist {
             });
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_and_pipe_paths_rejected() {
+        for p in [
+            r"\\.\pipe\foo",
+            r"//./pipe/foo",
+            r"\\./pipe\foo",
+            r"/\.\pipe\foo",
+            r"//?/pipe/foo",
+            r"\\?/globalroot\device\null",
+            r"\\?\GLOBALROOT\Device\Harddisk0",
+            r"\\?\mailslot\foo",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+            r"\\?\PhysicalDrive0",
+            r"\\?\C:",
+            r"\\localhost\pipe\foo",
+            r"\\127.0.0.1\pipe\foo",
+            r"\\?\UNC\localhost\pipe\foo",
+            r"\\localhost\mailslot\bar",
+            r"CON",
+            r"C:\tmp\nul.txt",
+            r"C:\tmp\COM1",
+            r"LPT9",
+        ] {
+            assert!(is_device_or_pipe_path(p), "expected rejected: {}", p);
+        }
+        for p in [
+            r"C:\Users\test\file.txt",
+            r"C:\Users\test\console.log",
+            r"\\server\share\dir\file.txt",
+            r"\\?\C:\Users\test\file.txt",
+            r"relative\path\com10.txt",
+        ] {
+            assert!(!is_device_or_pipe_path(p), "expected allowed: {}", p);
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn list_dir_entries_handles_multiple_batches() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ffr-ntq-{}-{}", std::process::id(), nanos));
+        fs::create_dir(&dir).unwrap();
+        let count = 300usize;
+        for i in 0..count {
+            fs::write(dir.join(format!("long_entry_name_{:04}.txt", i)), b"x").unwrap();
+        }
+        let entries = list_dir_entries(&dir.to_string_lossy()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let names: std::collections::HashSet<String> =
+            entries.into_iter().map(|e| e.name).collect();
+        assert_eq!(names.len(), count);
+        for i in 0..count {
+            assert!(names.contains(&format!("long_entry_name_{:04}.txt", i)));
+        }
     }
 }

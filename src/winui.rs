@@ -328,6 +328,7 @@ pub mod imp2 {
             return clip_set(&txt, cx);
         }
         if let Some(f) = a.opt_str("set_file") {
+            crate::fsops::reject_device_path("clip", &f)?;
             let s = std::fs::read_to_string(&f).map_err(|e| format!("ff clip: {}", e))?;
             let s = s.trim_end_matches(['\r', '\n']).to_string();
             return clip_set(&s, cx);

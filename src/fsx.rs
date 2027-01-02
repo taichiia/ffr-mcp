@@ -97,6 +97,7 @@ pub fn cmd_write(a: &Args, cx: &mut Ctx) -> CmdResult {
     if path_s.is_empty() {
         return Err("ff write: missing path".to_string());
     }
+    crate::fsops::reject_device_path("write", &path_s)?;
     let path = PathBuf::from(&path_s);
     let dry = a.flag("dry_run");
     let mkdirs = a.flag("mkdirs");
@@ -153,6 +154,7 @@ pub fn cmd_write(a: &Args, cx: &mut Ctx) -> CmdResult {
             .map_err(|e| format!("ff write: {}", e))?;
         b
     } else if let Some(f) = a.opt_str("stdin_file") {
+        crate::fsops::reject_device_path("write", &f)?;
         fs::read(&f).map_err(|e| format!("ff write: {}", crate::util::py_oserr(&e, &f)))?
     } else {
         return Err(
@@ -250,6 +252,10 @@ fn split_src_dst(paths: &[String]) -> Result<(Vec<String>, String), String> {
 pub fn cmd_cp(a: &Args, cx: &mut Ctx) -> CmdResult {
     let paths = a.list("paths");
     let (srcs, dst_s) = split_src_dst(&paths).map_err(|e| format!("ff cp: {}", e))?;
+    crate::fsops::reject_device_path("cp", &dst_s)?;
+    for s in &srcs {
+        crate::fsops::reject_device_path("cp", s)?;
+    }
     let rec = a.flag("recursive");
     let dry = a.flag("dry_run");
     let dst_is_dir = Path::new(&dst_s).is_dir();
@@ -321,6 +327,10 @@ pub fn cmd_cp(a: &Args, cx: &mut Ctx) -> CmdResult {
 pub fn cmd_mv(a: &Args, cx: &mut Ctx) -> CmdResult {
     let paths = a.list("paths");
     let (srcs, dst_s) = split_src_dst(&paths).map_err(|e| format!("ff mv: {}", e))?;
+    crate::fsops::reject_device_path("mv", &dst_s)?;
+    for s in &srcs {
+        crate::fsops::reject_device_path("mv", s)?;
+    }
     let dry = a.flag("dry_run");
     let force = a.flag("force");
     let dst_is_dir = Path::new(&dst_s).is_dir();
@@ -385,6 +395,44 @@ fn trash_delete(_paths: &[String]) -> Result<(), String> {
     Err("ff rm: --trash is Windows only".to_string())
 }
 
+/// Normalize paths for `SHFileOperationW(FO_DELETE, FOF_ALLOWUNDO)`: relative
+/// paths would be permanently deleted instead of moved to the Recycle Bin, and
+/// `\\?\` extended prefixes are rejected by `SHFileOperationW`. Rejects wildcards.
+fn prepare_trash_paths(paths: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let stripped = if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", rest)
+        } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            p.clone()
+        };
+        if stripped.contains('*') || stripped.contains('?') {
+            return Err(format!(
+                "ff rm: --trash does not allow wildcard characters in '{}'",
+                p
+            ));
+        }
+        let abs = abspath_str(&stripped);
+        let clean = if let Some(rest) = abs.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", rest)
+        } else if let Some(rest) = abs.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            abs
+        };
+        if clean.contains('*') || clean.contains('?') {
+            return Err(format!(
+                "ff rm: --trash does not allow wildcard characters in '{}'",
+                p
+            ));
+        }
+        out.push(clean);
+    }
+    Ok(out)
+}
+
 #[cfg(windows)]
 fn trash_delete(paths: &[String]) -> Result<(), String> {
     use std::ffi::c_void;
@@ -415,13 +463,13 @@ fn trash_delete(paths: &[String]) -> Result<(), String> {
         fn GetVolumePathNameW(file: *const u16, vol: *mut u16, cch: u32) -> i32;
         fn GetDriveTypeW(root: *const u16) -> u32;
     }
+    let abs_paths = prepare_trash_paths(paths)?;
     // --trash must never silently turn into a permanent delete. Recycle Bin
     // only reliably exists on local fixed drives; reject network/removable and
     // volumes where SHQueryRecycleBinW reports the bin is unavailable.
-    for p in paths {
+    for abs in &abs_paths {
         use std::os::windows::ffi::OsStrExt;
-        let abs = abspath_str(p);
-        let wp: Vec<u16> = std::ffi::OsStr::new(&abs)
+        let wp: Vec<u16> = std::ffi::OsStr::new(abs)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -429,7 +477,7 @@ fn trash_delete(paths: &[String]) -> Result<(), String> {
         let okv = unsafe { GetVolumePathNameW(wp.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) };
         if okv == 0 {
             let e = std::io::Error::last_os_error();
-            return Err(format!("ff rm: cannot resolve volume for '{}': {}", p, e));
+            return Err(format!("ff rm: cannot resolve volume for '{}': {}", abs, e));
         }
         let dt = unsafe { GetDriveTypeW(vol.as_ptr()) };
         if dt != 3
@@ -437,7 +485,7 @@ fn trash_delete(paths: &[String]) -> Result<(), String> {
         {
             return Err(format!(
                 "ff rm: --trash requires a local fixed drive with a Recycle Bin; '{}' is not on one (refusing permanent delete)",
-                p
+                abs
             ));
         }
         let mut info = ShQueryRbInfo {
@@ -449,14 +497,14 @@ fn trash_delete(paths: &[String]) -> Result<(), String> {
         if hr < 0 {
             return Err(format!(
                 "ff rm: Recycle Bin unavailable for '{}' (HRESULT 0x{:08x}); refusing --trash",
-                p, hr as u32
+                abs, hr as u32
             ));
         }
     }
     let mut wide: Vec<u16> = Vec::new();
-    for p in paths {
+    for abs in &abs_paths {
         use std::os::windows::ffi::OsStrExt;
-        let w: Vec<u16> = std::ffi::OsStr::new(p).encode_wide().collect();
+        let w: Vec<u16> = std::ffi::OsStr::new(abs).encode_wide().collect();
         wide.extend_from_slice(&w);
         wide.push(0);
     }
@@ -580,6 +628,7 @@ pub fn cmd_touch(a: &Args, cx: &mut Ctx) -> CmdResult {
     }
     let mut lines = Vec::new();
     for p in &paths {
+        crate::fsops::reject_device_path("touch", p)?;
         let pp = Path::new(p);
         match fs::OpenOptions::new()
             .create(true)
@@ -603,4 +652,25 @@ pub fn cmd_touch(a: &Args, cx: &mut Ctx) -> CmdResult {
     ]);
     emit(cx, a, &v, &lines.join("\n"));
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_trash_paths_normalizes_and_rejects_wildcards() {
+        let out = prepare_trash_paths(&["relative_file.txt".to_string()]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(Path::new(&out[0]).is_absolute(), "got {}", out[0]);
+        #[cfg(windows)]
+        {
+            let stripped = prepare_trash_paths(&[r"\\?\C:\Temp\foo.txt".to_string()]).unwrap();
+            assert_eq!(stripped[0], r"C:\Temp\foo.txt");
+            let unc = prepare_trash_paths(&[r"\\?\UNC\server\share\foo.txt".to_string()]).unwrap();
+            assert_eq!(unc[0], r"\\server\share\foo.txt");
+        }
+        assert!(prepare_trash_paths(&["*.txt".to_string()]).is_err());
+        assert!(prepare_trash_paths(&["a?.txt".to_string()]).is_err());
+    }
 }
